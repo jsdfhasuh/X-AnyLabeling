@@ -883,6 +883,8 @@ class FastRunUiSession(_LocalizedRunView, QtCore.QObject):
         }
 
     def _resolve_dirty(self, title):
+        if getattr(self.labeling_widget, "annotation_save_pending", False):
+            return None
         if bool(
             getattr(
                 self.labeling_widget,

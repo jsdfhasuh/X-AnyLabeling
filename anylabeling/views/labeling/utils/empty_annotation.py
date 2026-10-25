@@ -2,6 +2,7 @@
 
 import os
 import time
+from contextlib import contextmanager
 
 from PyQt5 import QtCore, QtGui, QtWidgets
 
@@ -22,6 +23,8 @@ STATUS_TEXT = {
     "stale": "标注已变化",
     "conflict": "标注冲突",
     "recovery": "待恢复",
+    "saving": "正在保存",
+    "save_failed": "保存失败",
 }
 TITLE = "确认无目标并下一张"
 
@@ -94,6 +97,10 @@ class EmptyAnnotationController(QtCore.QObject):
         super().__init__(widget)
         self.widget = widget
         self.busy = False
+        self._confirm_after_save = None
+        save_controller = getattr(widget, "annotation_save_controller", None)
+        if save_controller is not None:
+            save_controller.finished.connect(self._confirmation_saved)
         self._cooldown_until = 0.0
         self._refresh_scheduled = False
         self._record_key = None
@@ -104,6 +111,8 @@ class EmptyAnnotationController(QtCore.QObject):
         self._status_task = None
         self._pending_status = None
         self._validate_scheduled = False
+        self._status_defer_depth = 0
+        self._deferred_refresh = False
         self.action = QtWidgets.QAction(new_icon("done"), TITLE, widget)
         self.action.setObjectName("confirm_empty_next")
         self.action.setAutoRepeat(False)
@@ -296,8 +305,23 @@ class EmptyAnnotationController(QtCore.QObject):
         if self.widget.isVisible():
             self.schedule_status_refresh(validate=True)
 
+    @contextmanager
+    def defer_status_refresh(self):
+        """Delay display reads during one mutation, not authoritative checks."""
+        self._status_defer_depth += 1
+        try:
+            yield
+        finally:
+            self._status_defer_depth -= 1
+            if not self._status_defer_depth and self._deferred_refresh:
+                self._deferred_refresh = False
+                self.schedule_status_refresh()
+
     def schedule_status_refresh(self, validate=False):
         self._validate_scheduled = self._validate_scheduled or validate
+        if self._status_defer_depth or getattr(self.widget, "annotation_save_pending", False):
+            self._deferred_refresh = True
+            return
         if not self._refresh_scheduled:
             self._refresh_scheduled = True
             QtCore.QTimer.singleShot(0, self.refresh_current_status)
@@ -312,6 +336,10 @@ class EmptyAnnotationController(QtCore.QObject):
 
     def refresh_current_status(self):
         self._refresh_scheduled = False
+        if self._status_defer_depth or getattr(self.widget, "annotation_save_pending", False):
+            self._deferred_refresh = True
+            return
+        self._deferred_refresh = False
         validate, self._validate_scheduled = self._validate_scheduled, False
         widget = self.widget
         context = getattr(widget, "auto_labeling_host_context", None)
@@ -320,6 +348,12 @@ class EmptyAnnotationController(QtCore.QObject):
         reader = getattr(context, "read_annotation_display_status", None)
         record = self._record()
         if record is None or not callable(reader):
+            return
+        save_controller = getattr(widget, "annotation_save_controller", None)
+        failed = getattr(save_controller, "last_failed_snapshot", None)
+        if (getattr(widget, "dirty", False) and failed is not None
+                and failed.image_path == widget.filename):
+            self.set_row_status(widget.filename, "save_failed")
             return
         if getattr(widget, "auto_labeling_commit_blocked", False):
             self.set_row_status(widget.filename, "recovery")
@@ -351,6 +385,11 @@ class EmptyAnnotationController(QtCore.QObject):
                 getattr(self.widget, "_loaded_label_document_digest", None))
 
     def _start_status_read(self, request):
+        if self._status_defer_depth or getattr(self.widget, "annotation_save_pending", False):
+            self._pending_status = request
+            self._deferred_refresh = True
+            return
+        self._pending_status = None
         self._status_task = _StatusRead(*request)
         self._status_task.result.ready.connect(
             self._status_ready, QtCore.Qt.QueuedConnection
@@ -415,6 +454,13 @@ class EmptyAnnotationController(QtCore.QObject):
         record = self._record()
         self.busy = True
         self.refresh_action()
+        save_controller = getattr(widget, "annotation_save_controller", None)
+        if save_controller is not None and save_controller.available():
+            self._confirm_after_save = (context, original)
+            widget.request_save_file()
+            if not widget.annotation_save_pending:
+                self._confirmation_saved(False)
+            return False
         try:
             # Normal save owns CAS, intent, atomic write and checkpoint.
             status = context.read_annotation_display_status(record.image_id)
@@ -468,6 +514,39 @@ class EmptyAnnotationController(QtCore.QObject):
             logger.exception("Empty annotation confirmation failed")
             widget.status("确认无目标失败：" + str(exc))
             return False
+        finally:
+            self.busy = False
+            self._cooldown_until = time.monotonic() + 0.5
+            self.schedule_status_refresh()
+            self.refresh_action()
+
+    def _confirmation_saved(self, success):
+        pending, self._confirm_after_save = self._confirm_after_save, None
+        if pending is None:
+            return
+        widget = self.widget
+        context, original = pending
+        try:
+            if (not success or widget.dirty or widget.filename != original
+                    or widget.auto_labeling_host_context is not context):
+                return
+            # A successful save emits only after the validated checkpoint.
+            if self._cache is None or self._cache.get("status") != "confirmed_empty":
+                widget.status("空标注提交尚未确认，请检查标注状态")
+                return
+            index = widget.fn_to_index.get(str(original))
+            if index is None or index + 1 >= widget.file_list_widget.count():
+                widget.status("已确认无目标，当前已是最后一张")
+                return
+            widget.open_next_image()
+            if widget.filename == original or widget.image.isNull():
+                widget.status("当前图片已确认无目标；下一张加载失败，请重新选择图片")
+            else:
+                widget.status("上一张已确认无目标")
+        except Exception:
+            from ..logger import logger
+            logger.exception("Navigation failed after empty annotation commit")
+            widget.status("当前图片已确认无目标；下一张加载失败，请重新选择图片")
         finally:
             self.busy = False
             self._cooldown_until = time.monotonic() + 0.5

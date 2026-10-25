@@ -1405,10 +1405,36 @@ class Canvas(
         for shape in list(shapes):
             if shape in self.shapes:
                 self.shapes.remove(shape)
+                self.visible.pop(shape, None)
+                shape.selected = False
+                shape.highlight_clear()
                 deleted_shapes.append(shape)
             while shape in self.selected_shapes:
                 self.selected_shapes.remove(shape)
+                shape.selected = False
                 selection_changed = True
+        hover_deleted = self.h_hape in deleted_shapes
+        previous_hover_deleted = self.prev_h_shape in deleted_shapes
+        if hover_deleted:
+            self.h_hape = self.h_vertex = self.h_edge = None
+            self.h_shape_is_selected = False
+            self.is_move_editing = self.moving_shape = False
+            self.setToolTip("")
+            self.setStatusTip("")
+            self.override_cursor(CURSOR_DEFAULT)
+        if previous_hover_deleted:
+            self.prev_h_shape = self.prev_h_vertex = self.prev_h_edge = None
+        if hover_deleted or previous_hover_deleted:
+            self.vertex_selected.emit(self.h_vertex is not None)
+            self.shape_hover_changed.emit()
+        if selection_changed:
+            self.selected_shapes_copy = []
+            if not self.selected_shapes:
+                self.set_hiding(False)
+                self.h_shape_is_selected = False
+                self.is_move_editing = self.moving_shape = False
+                self.rotating_shape = False
+            self.selection_changed.emit(list(self.selected_shapes))
         if deleted_shapes:
             self.store_shapes()
         if deleted_shapes or selection_changed:
@@ -1417,12 +1443,7 @@ class Canvas(
 
     def delete_shape(self, shape):
         """Remove a specific shape"""
-        if shape in self.selected_shapes:
-            self.selected_shapes.remove(shape)
-        if shape in self.shapes:
-            self.shapes.remove(shape)
-        self.store_shapes()
-        self.update()
+        self.delete_shapes([shape])
 
     def duplicate_selected_shapes(self):
         """Duplicate selected shapes"""

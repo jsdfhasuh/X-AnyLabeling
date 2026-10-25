@@ -472,6 +472,8 @@ class AutoLabelingWidget(QWidget):
         return run_all_images(self.parent)
 
     def open_continuous_auto_labeling(self, initial_delay=0.0):
+        if getattr(self.parent, "annotation_save_pending", False):
+            return False
         if self._fast_run_session is not None:
             self.model_manager.new_model_status.emit(
                 auto_labeling_text_v1("already_running")
@@ -862,6 +864,8 @@ class AutoLabelingWidget(QWidget):
 
     def run_prediction(self):
         """Run prediction"""
+        if getattr(self.parent, "annotation_save_pending", False):
+            return
         if self.parent.filename is not None:
             if (
                 self.button_skip_detection.isChecked()
@@ -884,6 +888,8 @@ class AutoLabelingWidget(QWidget):
 
     def run_vl_prediction(self):
         """Run visual-language prediction"""
+        if getattr(self.parent, "annotation_save_pending", False):
+            return
         if self.parent.filename is not None and self.edit_text:
             self.model_manager.set_auto_labeling_marks([])
             self.model_manager.predict_shapes_threading(
@@ -1063,6 +1069,8 @@ class AutoLabelingWidget(QWidget):
             getattr(self, widget).hide()
 
     def on_new_marks(self, marks):
+        if getattr(self.parent, "annotation_save_pending", False):
+            return
         """Handle new marks"""
         self.model_manager.set_auto_labeling_marks(marks)
         if self.skip_auto_prediction:

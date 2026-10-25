@@ -46,6 +46,7 @@ class AnnotationCommitBridgeV1:
     def __init__(self, labeling_widget):
         self.widget = labeling_widget
         self._pending_commit = None
+        self.loaded_save_target = None
 
     @property
     def pending_commit(self):
@@ -59,6 +60,9 @@ class AnnotationCommitBridgeV1:
         current = resolve_existing_label(path)
         self.widget._loaded_label_path = path
         self.widget._loaded_label_document_digest = current.document_digest
+        context = getattr(self.widget, "auto_labeling_host_context", None)
+        if getattr(context, "background_annotation_save_enabled", False):
+            self.loaded_save_target = self._target(self.widget.filename)
         return current
 
     def pre_document_digest(self, label_path):
@@ -85,6 +89,8 @@ class AnnotationCommitBridgeV1:
         )
 
     def _target(self, image_path):
+        if getattr(self.widget, "annotation_save_pending", False):
+            raise AnnotationCommitBridgeError("annotation_save_pending")
         context = getattr(self.widget, "auto_labeling_host_context", None)
         if context is not None and hasattr(context, "annotation_item_store"):
             canonical_image = _canonical(image_path)
@@ -139,11 +145,21 @@ class AnnotationCommitBridgeV1:
         return None if target is None else target["label_path"]
 
     def persistence_scope(self):
+        if getattr(self.widget, "annotation_save_pending", False):
+            raise AnnotationCommitBridgeError("annotation_save_pending")
         context = getattr(self.widget, "auto_labeling_host_context", None)
         scope = getattr(context, "annotation_save_scope", None)
         return scope() if callable(scope) else nullcontext()
 
     def _display_checkpoint(self, image_path, result, current):
+        if self.loaded_save_target is not None and isinstance(result, tuple):
+            item = result[1]
+            self.loaded_save_target = dict(
+                self.loaded_save_target,
+                item_revision=item["revision"],
+                document_digest=item["staged_document_digest"],
+                semantic_digest=item["staged_semantic_digest"],
+            )
         context = getattr(self.widget, "auto_labeling_host_context", None)
         project = getattr(
             context, "annotation_display_snapshot_from_checkpoint", None
@@ -541,6 +557,8 @@ class AnnotationCommitBridgeV1:
             raise
 
     def integrity_refresh(self):
+        if getattr(self.widget, "annotation_save_pending", False):
+            raise AnnotationCommitBridgeError("annotation_save_pending")
         if not getattr(self.widget, "auto_labeling_commit_blocked", False):
             return None
         pending = self._pending_commit
@@ -603,9 +621,42 @@ class AnnotationCommitBridgeV1:
                     current.semantic_digest,
                 )
                 if action != "RETRY":
-                    raise AnnotationCommitBridgeError(
-                        "manual_commit_recovery_failed", action
+                    receipt = _item.get("commit_receipt") or {}
+                    unchanged = (
+                        action == "NO_OP"
+                        and _item["revision"]
+                        == event["base_session_item_revision"]
+                        and (
+                            _item["staged_document_digest"],
+                            _item["staged_semantic_digest"],
+                        ) == pre
                     )
+                    checkpointed = (
+                        action in {"NO_OP", "CHECKPOINTED"}
+                        and observed_v2 == intended
+                        and receipt.get("event_id") == event["event_id"]
+                        and receipt.get("phase") == "checkpointed"
+                        and (
+                            _item["staged_document_digest"],
+                            _item["staged_semantic_digest"],
+                        ) == intended
+                    )
+                    if checkpointed:
+                        self.widget._loaded_label_path = pending["label_path"]
+                        self.widget._loaded_label_document_digest = (
+                            current.document_digest
+                        )
+                        self._clear_failure()
+                        self._display_checkpoint(
+                            image_path, (action, _item), current
+                        )
+                        return action, _item
+                    # A prepare failure may leave no intent at all. Only the
+                    # exact unchanged pre-revision is safe to retry.
+                    if not unchanged:
+                        raise AnnotationCommitBridgeError(
+                            "manual_commit_recovery_failed", action
+                        )
                 self._clear_failure()
                 return "ROLLED_BACK"
             if observed_v2 != intended:

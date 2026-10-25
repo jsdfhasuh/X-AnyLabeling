@@ -166,8 +166,12 @@ class LabelListWidget(QtWidgets.QListView):
         item.setSizeHint(self.itemDelegate().sizeHint(None, None))
 
     def remove_item(self, item):
-        index = self.model().indexFromItem(item)
-        self.model().removeRows(index.row(), 1)
+        model = self.model()
+        index = model.indexFromItem(item)
+        if index.isValid():
+            # Programmatic removal is not the final removal of an InternalMove.
+            # Keep normal row/selection signals without notifying a reorder.
+            QtGui.QStandardItemModel.removeRows(model, index.row(), 1)
 
     def select_item(self, item):
         index = self.model().indexFromItem(item)
