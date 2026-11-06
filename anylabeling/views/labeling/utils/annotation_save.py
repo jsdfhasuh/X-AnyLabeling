@@ -1,19 +1,24 @@
-"""Single-flight background persistence for image-centric manual sessions."""
+"""Ordered, bounded persistence for image-centric manual sessions."""
 
 import copy
 import os
-from dataclasses import dataclass
+import sys
+from collections import deque
+from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 
 from PyQt5 import QtCore, QtWidgets
 
 from ..label_file import LabelFile
 from ..logger import logger
+from ..shape import Shape
 from .auto_labeling_commit_bridge import (
     AnnotationCommitBridgeError,
     AnnotationCommitBridgeV1,
     _canonical,
 )
+from .interaction_performance import get_diagnostics
+from .auto_labeling_commit import resolve_existing_label
 
 
 @dataclass(frozen=True)
@@ -31,6 +36,12 @@ class SaveSnapshot:
     loaded_digest: str
     pending_commit: object
     blocked: bool
+    trace: dict = field(default_factory=dict)
+    task_id: int = 0
+    predecessor: int = 0
+    size_bytes: int = 0
+    recovery_checkpoint: object = None
+    display_signature_reader: object = None
 
 
 class _SnapshotBridge(AnnotationCommitBridgeV1):
@@ -49,6 +60,7 @@ class _SnapshotBridge(AnnotationCommitBridgeV1):
         self.loaded_save_target = dict(snapshot.target)
         self._pending_commit = copy.deepcopy(snapshot.pending_commit)
         self.checkpoint = None
+        self.snapshot_checkpoint = snapshot.recovery_checkpoint
 
     def _target(self, image_path):
         if _canonical(image_path) != _canonical(self.widget.filename):
@@ -60,9 +72,22 @@ class _SnapshotBridge(AnnotationCommitBridgeV1):
         self.checkpoint = (image_path, result, current)
 
     def recover(self):
+        if self.snapshot_checkpoint is not None:
+            image_path, result, expected = self.snapshot_checkpoint
+            current = resolve_existing_label(self.loaded_save_target["label_path"])
+            item = self.loaded_save_target["item_store"].read_item(
+                self.loaded_save_target["image_id"]
+            )
+            if (current.document_digest != expected.document_digest
+                    or current.semantic_digest != expected.semantic_digest
+                    or item["revision"] != result[1]["revision"]
+                    or item.get("commit_receipt") != result[1].get("commit_receipt")):
+                raise AnnotationCommitBridgeError("manual_commit_recovery_failed")
+            self._display_checkpoint(image_path, result, current)
+            return True
         if not self.widget.auto_labeling_commit_blocked:
-            return
-        self.integrity_refresh()
+            return False
+        result = self.integrity_refresh()
         # Only our explicit recovery may rebase an old snapshot revision.
         target = self.loaded_save_target
         item = target["item_store"].read_item(target["image_id"])
@@ -72,6 +97,11 @@ class _SnapshotBridge(AnnotationCommitBridgeV1):
             document_digest=item["staged_document_digest"],
             semantic_digest=item["staged_semantic_digest"],
         )
+        if isinstance(result, tuple):
+            current = resolve_existing_label(target["label_path"])
+            self._display_checkpoint(self.widget.filename, result, current)
+            return True
+        return False
 
 
 class _SaveThread(QtCore.QThread):
@@ -81,15 +111,51 @@ class _SaveThread(QtCore.QThread):
         self.bridge = _SnapshotBridge(snapshot)
         self.label_file = None
         self.error = None
+        self.display_signature = None
 
     def run(self):
+        diagnostics = get_diagnostics()
+        if diagnostics is None:
+            self._persist()
+            self._capture_display_signature()
+            return
+        with diagnostics.request_scope(self.snapshot.trace):
+            diagnostics.milestone("annotation.save.worker_started")
+            with diagnostics.span("annotation.save.worker"):
+                self._persist()
+                self._capture_display_signature()
+            diagnostics.milestone(
+                "annotation.save.worker_finished", success=self.error is None
+            )
+
+    def _capture_display_signature(self):
+        reader = self.snapshot.display_signature_reader
+        if self.error is not None or not callable(reader) or self.bridge.checkpoint is None:
+            return
+        try:
+            before = reader(self.snapshot.target["image_id"])
+            current = resolve_existing_label(self.snapshot.label_path)
+            after = reader(self.snapshot.target["image_id"])
+            expected = self.bridge.checkpoint[2]
+            if (before == after and current.document_digest == expected.document_digest
+                    and current.semantic_digest == expected.semantic_digest):
+                self.display_signature = after
+        except (OSError, ValueError):
+            # A presentation hint cannot revoke a durable save.
+            pass
+
+    def _persist(self):
         snapshot, bridge = self.snapshot, self.bridge
         try:
             store = snapshot.target["item_store"]
             # Acquire and release leases and SQLite connections on this thread.
             # Keep intent and checkpoint independent; do not pool transactions.
             with store.operation_scope("write", "manual_annotation_save"):
-                bridge.recover()
+                if bridge.recover():
+                    self.label_file = LabelFile(
+                        snapshot.label_path, os.path.dirname(snapshot.image_path)
+                    )
+                    return
                 os.makedirs(
                     os.path.dirname(snapshot.label_path), exist_ok=True
                 )
@@ -123,21 +189,258 @@ class _SaveThread(QtCore.QThread):
             logger.exception("Background annotation persistence failed")
 
 
-class AnnotationSaveController(QtCore.QObject):
-    """Hold one detached save until its worker has released all resources."""
+def _snapshot_size(value):
+    """Conservative accounting including containers and embedded image bytes."""
+    size = sys.getsizeof(value)
+    if isinstance(value, dict):
+        size += sum(_snapshot_size(k) + _snapshot_size(v) for k, v in value.items())
+    elif isinstance(value, (tuple, list)):
+        size += sum(_snapshot_size(v) for v in value)
+    return size
 
+
+class AnnotationSaveController(QtCore.QObject):
+    """Keep editing independent of ordered, versioned durable completions."""
+
+    # This signal means the queue drained, or stopped on a retained failure.
     finished = QtCore.pyqtSignal(bool)
+    task_finished = QtCore.pyqtSignal(str, int, bool)
+    MAX_TASKS = 32
+    MAX_BYTES = 64 * 1024 * 1024
+    MAX_DRAFTS = 16
+    MAX_BASELINES = 64
 
     def __init__(self, widget):
         super().__init__(widget)
         self.widget = widget
         self.thread = None
+        self.queue = deque()
+        self.queued_bytes = 0
+        self.paused = False
+        self._backpressure = False
+        self.closing = False
+        self._serial = 0
+        self._latest = {}
+        self._durable = {}
+        self.drafts = {}
+        self.draft_bytes = 0
         self.last_failed_snapshot = None
         self.last_failed_outcome = None
 
     @property
     def pending(self):
-        return self.thread is not None
+        return self.thread is not None or (bool(self.queue) and not self.paused)
+
+    @property
+    def has_work(self):
+        return self.thread is not None or bool(self.queue)
+
+    @property
+    def full(self):
+        return (self._backpressure
+                or len(self.queue) + int(self.thread is not None) >= self.MAX_TASKS
+                or self.queued_bytes + self.draft_bytes >= self.MAX_BYTES)
+
+    @property
+    def current_is_durable(self):
+        filename = _canonical(self.widget.filename or "")
+        return any(key[:3] == self._identity() and key[-1] == filename
+                   and value[2] == self.widget._annotation_edit_generation
+                   for key, value in self._durable.items())
+
+    @property
+    def edit_allowed(self):
+        return not (self.closing or self.full)
+
+    def _draft_key(self, filename):
+        return self._identity() + (_canonical(filename),)
+
+    def _prune_baselines(self):
+        active = {self._key(s) for s in self.queue}
+        if self.thread is not None:
+            active.add(self._key(self.thread.snapshot))
+        paths = {key[-1] for key in self.drafts}
+        paths.add(_canonical(self.widget.filename or ""))
+        loader = getattr(self.widget, "annotation_load_controller", None)
+        if getattr(loader, "target", None):
+            paths.add(_canonical(loader.target))
+        for key in list(self._durable):
+            if len(self._durable) <= self.MAX_BASELINES:
+                break
+            if key not in active and key[-1] not in paths:
+                self._durable.pop(key)
+                self._latest.pop(key, None)
+
+    def can_navigate(self, filename):
+        if self.closing:
+            self.widget.status("正在关闭，请等待保存完成")
+            return False
+        if self.full and self._draft_key(filename) not in self.drafts:
+            self.widget.status("保存队列已满，完成保存后可继续切图")
+            return False
+        return True
+
+    def load_draft(self, filename):
+        draft = self.drafts.get(self._draft_key(filename))
+        if draft is None:
+            return None
+        # Services retain identity; all editable data is detached.
+        return dict(draft, payload=copy.deepcopy(draft["payload"]),
+                    undo=copy.deepcopy(draft["undo"]),
+                    target=dict(draft["target"]))
+
+    def _generation_queued(self):
+        tasks = list(self.queue)
+        if self.thread is not None:
+            tasks.append(self.thread.snapshot)
+        return any(self._current(s)
+                   and s.generation == self.widget._annotation_edit_generation
+                   for s in tasks)
+
+    def leave_current(self, filename):
+        widget = self.widget
+        if not self.can_navigate(filename):
+            return False
+        if not widget.filename or not widget.dirty:
+            return True
+        if _canonical(filename) == _canonical(widget.filename):
+            # Reloading a dirty image must restore its own draft too.
+            return False
+        key = self._draft_key(widget.filename)
+        if key not in self.drafts and len(self.drafts) >= self.MAX_DRAFTS:
+            widget.status("待保存图片已达上限，请等待保存后再切图")
+            return False
+        bridge = widget.annotation_commit_bridge
+        draft = dict(
+            payload=copy.deepcopy(widget.annotation_save_payload(widget.get_label_file())),
+            image_data=widget.image_data,
+            undo=[[s.to_dict() for s in entry] for entry in widget.canvas.shapes_backups],
+            selected=[widget.canvas.shapes.index(s) for s in widget.canvas.selected_shapes
+                      if s in widget.canvas.shapes],
+            zoom=(widget.zoom_mode, widget.zoom_widget.value()),
+            scroll={o: bar.value() for o, bar in widget.scroll_bars.items()},
+            generation=widget._annotation_edit_generation,
+            target=dict(bridge.loaded_save_target),
+            loaded_path=widget._loaded_label_path,
+            loaded_digest=widget._loaded_label_document_digest,
+            blocked=widget.auto_labeling_commit_blocked,
+            pending_commit=copy.deepcopy(bridge.pending_commit),
+            error=copy.deepcopy(widget.auto_labeling_commit_error),
+        )
+        size = _snapshot_size(draft["payload"]) + _snapshot_size(draft["undo"])
+        size += _snapshot_size(draft["image_data"]) + _snapshot_size(draft["selected"])
+        old_draft = self.drafts.get(key)
+        old_size = (old_draft or {}).get("size_bytes", 0)
+        # Reserve the draft before enqueue, so both allocations count toward
+        # one limit; refusal leaves the visible image and graph untouched.
+        if self.queued_bytes + self.draft_bytes - old_size + size > self.MAX_BYTES:
+            widget.status("待保存草稿达到内存上限，当前图已保留，请等待保存")
+            return False
+        self.draft_bytes += size - old_size
+        draft["size_bytes"] = size
+        self.drafts[key] = draft
+        if not self._generation_queued() and not self.current_is_durable:
+            if not self._request(widget.get_label_file(), "MANUAL_SAVE"):
+                self.draft_bytes -= size - old_size
+                self.drafts.pop(key)
+                if old_draft is not None:
+                    self.drafts[key] = old_draft
+                return False
+        return True
+
+    def restore_loaded(self, draft=None):
+        widget = self.widget
+        self._prune_baselines()
+        bridge = widget.annotation_commit_bridge
+        if draft is None:
+            widget.auto_labeling_commit_blocked = False
+            widget.auto_labeling_commit_error = None
+            bridge._pending_commit = None
+            widget.actions.save.setEnabled(widget.dirty)
+            return
+        widget._annotation_edit_generation = draft["generation"]
+        widget.canvas.shapes_backups = [
+            [Shape().load_from_dict(s) for s in entry] for entry in draft["undo"]
+        ]
+        widget.shape_selection_changed([
+            widget.canvas.shapes[i] for i in draft["selected"]
+            if i < len(widget.canvas.shapes)
+        ])
+        widget.zoom_mode = draft["zoom"][0]
+        widget.set_zoom(draft["zoom"][1])
+        for orientation, value in draft["scroll"].items():
+            widget.set_scroll(orientation, value)
+        bridge._pending_commit = copy.deepcopy(draft["pending_commit"])
+        widget.auto_labeling_commit_blocked = draft["blocked"]
+        widget.auto_labeling_commit_error = copy.deepcopy(draft["error"])
+        durable = next((value for key, value in self._durable.items()
+                        if key[:3] == self._identity()
+                        and key[-1] == _canonical(widget.filename)), None)
+        if durable is not None:
+            outcome = durable[1]
+            bridge.loaded_save_target = dict(outcome.loaded_save_target)
+            widget._loaded_label_path = outcome.widget._loaded_label_path
+            widget._loaded_label_document_digest = outcome.widget._loaded_label_document_digest
+        failed = self.last_failed_snapshot
+        if failed is not None and self._current(failed):
+            outcome = self.last_failed_outcome
+            bridge._pending_commit = copy.deepcopy(outcome.pending_commit)
+            widget.auto_labeling_commit_blocked = outcome.widget.auto_labeling_commit_blocked
+            widget.auto_labeling_commit_error = outcome.widget.auto_labeling_commit_error
+        widget.dirty = not self.current_is_durable
+        widget.actions.save.setEnabled(widget.dirty)
+        widget.actions.undo.setEnabled(widget.canvas.is_shape_restorable)
+        widget.paint_canvas()
+
+    def eventFilter(self, owner, event):
+        window = getattr(owner, "window", None)
+        try:
+            relevant = callable(window) and window() is self.widget.window()
+        except RuntimeError:
+            # Qt can deliver final child events during parent destruction.
+            return False
+        if not relevant:
+            return False
+        if (event.type() == QtCore.QEvent.KeyPress
+                and event.key() == QtCore.Qt.Key_Escape
+                and self.has_work and not self.widget.canvas.current):
+            self.widget.window().close()
+            return True
+        if self.edit_allowed or not self.available():
+            return False
+        if event.type() in (QtCore.QEvent.KeyPress, QtCore.QEvent.ShortcutOverride):
+            view_keys = {QtCore.Qt.Key_Escape, QtCore.Qt.Key_Control,
+                         QtCore.Qt.Key_Shift, QtCore.Qt.Key_Alt}
+            if event.modifiers() & QtCore.Qt.ControlModifier and event.key() in (
+                    QtCore.Qt.Key_C, QtCore.Qt.Key_S, QtCore.Qt.Key_Plus,
+                    QtCore.Qt.Key_Minus, QtCore.Qt.Key_Equal):
+                return False
+            if event.key() not in view_keys:
+                event.accept()
+                self.widget.status("保存队列已满或正在关闭，请等待保存；仍可滚轮查看")
+                return True
+        if event.type() in (QtCore.QEvent.MouseButtonPress,
+                            QtCore.QEvent.MouseButtonDblClick):
+            if (owner is self.widget.canvas
+                    and event.button() == QtCore.Qt.LeftButton):
+                self.widget.status("保存队列已满或正在关闭，请等待保存")
+                return True
+        editors = (self.widget.flag_widget,
+                   getattr(self.widget, "scroll_area", None))
+        if event.type() in (QtCore.QEvent.MouseButtonPress,
+                            QtCore.QEvent.MouseButtonDblClick,
+                            QtCore.QEvent.Wheel):
+            if any(panel is not None and (owner is panel or panel.isAncestorOf(owner))
+                   for panel in editors if isinstance(owner, QtWidgets.QWidget)):
+                return True
+        if (event.type() == QtCore.QEvent.Drop
+                and isinstance(owner, QtWidgets.QWidget)
+                and self.widget.label_list.isAncestorOf(owner)):
+            return True
+        if owner is self.widget.shape_text_edit and event.type() in (
+                QtCore.QEvent.InputMethod, QtCore.QEvent.Drop):
+            return True
+        return False
 
     def available(self):
         widget = self.widget
@@ -145,166 +448,266 @@ class AnnotationSaveController(QtCore.QObject):
         return bool(
             getattr(context, "background_annotation_save_enabled", False)
             and getattr(context, "session_purpose", None) == "labeling"
-            and isinstance(
-                widget.annotation_commit_bridge, AnnotationCommitBridgeV1
-            )
+            and isinstance(widget.annotation_commit_bridge, AnnotationCommitBridgeV1)
             and not getattr(widget, "auto_labeling_audit_active", False)
             and not getattr(widget, "_sequence_presentation_session", None)
         )
 
+    def _identity(self):
+        context = self.widget.auto_labeling_host_context
+        return (id(context), getattr(context, "project_id", None),
+                getattr(context, "active_session_id", None))
+
+    @staticmethod
+    def _key(snapshot):
+        return (snapshot.context_id, snapshot.project_id, snapshot.session_id,
+                snapshot.target["image_id"], _canonical(snapshot.image_path))
+
+    def _current(self, snapshot):
+        return (self._identity() == (snapshot.context_id, snapshot.project_id,
+                                    snapshot.session_id)
+                and _canonical(self.widget.filename or "")
+                == _canonical(snapshot.image_path))
+
+    def _duplicate(self, filename, generation, writer_kind):
+        tasks = list(self.queue)
+        if self.thread is not None:
+            tasks.append(self.thread.snapshot)
+        return any(self._current(s) and s.label_path == _canonical(filename)
+                   and s.generation == generation and s.writer_kind == writer_kind
+                   for s in tasks)
+
     def request(self, filename, writer_kind):
-        if self.pending:
-            return False
-        self.widget.dirty = True
-        self.widget.actions.save.setEnabled(True)
+        widget = self.widget
+        widget.dirty = True
+        widget.actions.save.setEnabled(True)
         try:
+            if self.paused:
+                if writer_kind != "AUTO_SAVE":
+                    self.paused = False
+                    self._start_next()
+            if self._duplicate(filename, widget._annotation_edit_generation, writer_kind):
+                return True
             return self._request(filename, writer_kind)
         except Exception as exc:
             logger.exception("Cannot create annotation save snapshot")
-            self.widget.status("无法开始保存标注：" + str(exc))
+            widget.status("无法开始保存标注：" + str(exc))
             return False
 
     def _request(self, filename, writer_kind):
         widget = self.widget
+        widget.canvas.installEventFilter(self)
+        widget.shape_text_edit.installEventFilter(self)
+        QtWidgets.QApplication.instance().installEventFilter(self)
         context = widget.auto_labeling_host_context
         manager = getattr(widget.auto_labeling_widget, "model_manager", None)
         lease = getattr(manager, "inference_lease", None)
         if getattr(lease, "is_active", False) and not getattr(
-            widget, "_applying_auto_labeling_result", False
-        ):
+                widget, "_applying_auto_labeling_result", False):
             widget.status("推理正在运行，请等待结果返回后保存")
             return False
         bridge = widget.annotation_commit_bridge
         target = bridge.loaded_save_target
-        if (
-            not target
-            or target["label_path"] != _canonical(filename)
-            or target["project_id"] != context.project_id
-            or target["session_id"] != context.active_session_id
-            or target["sink"] is not context.annotation_commit_sink
-            or target["item_store"] is not context.annotation_item_store
-        ):
+        if (not target or target["label_path"] != _canonical(filename)
+                or target["project_id"] != context.project_id
+                or target["session_id"] != context.active_session_id
+                or target["sink"] is not context.annotation_commit_sink
+                or target["item_store"] is not context.annotation_item_store):
             widget.status("保存上下文已变化，请重新加载当前图片")
             return False
         record = context.image_records_by_path.get(_canonical(widget.filename))
-        if (
-            record is None
-            or record.image_id != target["image_id"]
-            or getattr(context.annotation_session_lease, "released", True)
-        ):
+        if (record is None or record.image_id != target["image_id"]
+                or getattr(context.annotation_session_lease, "released", True)):
             widget.status("标注会话权限已失效，未开始保存")
             return False
+        if self.full:
+            widget.status("保存队列已满，当前修改仍在内存，请等待后再保存")
+            return False
+        diagnostics = get_diagnostics()
+        trace = diagnostics.new_request(
+            "save", identity=(context.project_id, context.active_session_id,
+                              target["image_id"]),
+            generation=widget._annotation_edit_generation,
+        ) if diagnostics else {}
+        if diagnostics:
+            diagnostics.milestone("annotation.save.requested", trace)
+        payload = copy.deepcopy(widget.annotation_save_payload(filename))
+        size = _snapshot_size(payload)
+        if self.queued_bytes + self.draft_bytes + size > self.MAX_BYTES:
+            self._backpressure = self.has_work
+            widget.status("保存快照超过内存上限，当前修改已保留，请等待或减少内嵌数据")
+            return False
+        self._serial += 1
         snapshot = SaveSnapshot(
-            widget._annotation_edit_generation,
-            id(context),
-            context.project_id,
-            context.active_session_id,
-            widget.filename,
-            _canonical(filename),
-            writer_kind,
-            copy.deepcopy(widget.annotation_save_payload(filename)),
-            dict(target),
-            widget._loaded_label_path,
-            widget._loaded_label_document_digest,
-            bridge.pending_commit,
-            widget.auto_labeling_commit_blocked,
+            widget._annotation_edit_generation, id(context), context.project_id,
+            context.active_session_id, widget.filename, _canonical(filename),
+            writer_kind, payload, dict(target), widget._loaded_label_path,
+            widget._loaded_label_document_digest, bridge.pending_commit,
+            widget.auto_labeling_commit_blocked, trace, self._serial,
+            size_bytes=size,
+            display_signature_reader=getattr(context, "annotation_display_signature", None),
         )
-        self._was_enabled = widget.isEnabled()
-        self._actions = [
-            (action, action.isEnabled())
-            for action in widget.findChildren(QtWidgets.QAction)
-        ]
+        key = self._key(snapshot)
+        snapshot = replace(snapshot, predecessor=self._latest.get(key, 0))
+        self._latest[key] = snapshot.task_id
+        if diagnostics:
+            diagnostics.milestone("annotation.save.snapshot_finished", trace,
+                                  snapshot_bytes=size)
+            diagnostics.milestone("annotation.save.queued", trace,
+                                  queue_depth=len(self.queue) + 1)
+        self.queue.append(snapshot)
+        self.queued_bytes += size
+        controller = widget.empty_annotation_controller
+        controller.invalidate_status()
+        controller.set_row_status(widget.filename, "saving")
+        widget.status("正在后台保存标注，可以继续编辑...")
+        self._start_next()
+        return True
+
+    def _start_next(self):
+        if self.thread is not None or self.paused or not self.queue:
+            return
+        snapshot = self.queue.popleft()
+        previous = self._durable.get(self._key(snapshot))
+        # Only a verified local predecessor may advance a queued CAS base.
+        if (previous is not None and snapshot.predecessor == previous[0]
+                and snapshot.pending_commit is None and not snapshot.blocked
+                and snapshot.recovery_checkpoint is None):
+            outcome = previous[1]
+            snapshot = replace(
+                snapshot, target=dict(outcome.loaded_save_target),
+                loaded_path=outcome.widget._loaded_label_path,
+                loaded_digest=outcome.widget._loaded_label_document_digest,
+                pending_commit=None, blocked=False,
+            )
         self.thread = _SaveThread(snapshot)
         self.thread.finished.connect(self._finished)
         try:
-            widget.setEnabled(False)
-            for action, _enabled in self._actions:
-                action.setEnabled(False)
-            controller = widget.empty_annotation_controller
-            controller.invalidate_status()
-            controller.set_row_status(widget.filename, "saving")
-            widget.status("正在保存标注，请等待写入完成...")
             self.thread.start()
         except Exception as exc:
             self.thread.error = exc
             self._finished()
-        return True
 
     @QtCore.pyqtSlot()
     def _finished(self):
         thread, self.thread = self.thread, None
-        snapshot = thread.snapshot
-        widget = self.widget
-        context = widget.auto_labeling_host_context
-        same_identity = (
-            id(context) == snapshot.context_id
-            and getattr(context, "project_id", None) == snapshot.project_id
-            and getattr(context, "active_session_id", None)
-            == snapshot.session_id
-            and widget.filename == snapshot.image_path
-        )
-        same_generation = (
-            widget._annotation_edit_generation == snapshot.generation
-        )
-        success = thread.error is None and same_identity and same_generation
-        widget.setEnabled(self._was_enabled)
-        for action, enabled in self._actions:
-            action.setEnabled(enabled)
-        self._actions = []
+        if thread is None:
+            return
+        snapshot, outcome = thread.snapshot, thread.bridge
+        same_session = self._identity() == (
+            snapshot.context_id, snapshot.project_id, snapshot.session_id)
+        success = thread.error is None and same_session
+        current = self._current(snapshot)
+        diagnostics = get_diagnostics()
+        if diagnostics:
+            diagnostics.milestone("annotation.save.callback", snapshot.trace,
+                                  success=success)
+        if success:
+            self.queued_bytes -= snapshot.size_bytes
+            self._backpressure = False
+            self._durable[self._key(snapshot)] = (
+                snapshot.task_id, outcome, snapshot.generation
+            )
+            self.last_failed_snapshot = self.last_failed_outcome = None
+            draft_key = self._draft_key(snapshot.image_path)
+            draft = self.drafts.get(draft_key)
+            if draft is not None and draft["generation"] == snapshot.generation:
+                self.draft_bytes -= draft["size_bytes"]
+                self.drafts.pop(draft_key)
+        else:
+            # Keep the exact failed version ahead of all successors. A retry
+            # recovers its intent/checkpoint before writing any newer version.
+            retry = replace(
+                snapshot, target=dict(outcome.loaded_save_target),
+                loaded_path=outcome.widget._loaded_label_path,
+                loaded_digest=outcome.widget._loaded_label_document_digest,
+                pending_commit=copy.deepcopy(outcome.pending_commit),
+                blocked=outcome.widget.auto_labeling_commit_blocked,
+                recovery_checkpoint=outcome.checkpoint,
+            )
+            self.queue.appendleft(retry)
+            self.paused = True
+            self.last_failed_snapshot = retry
+            self.last_failed_outcome = outcome
         try:
-            self._apply_outcome(thread, same_identity, success)
+            self._apply_outcome(thread, current, success)
         except Exception:
+            # Presentation does not revoke an already durable version.
             logger.exception("Cannot display annotation save result")
-            if same_identity:
-                widget.dirty = True
-                widget.actions.save.setEnabled(True)
-            success = False
+            if current:
+                self.widget.dirty = True
+                self.widget.actions.save.setEnabled(True)
         finally:
-            self.last_failed_snapshot = None if success else snapshot
-            self.last_failed_outcome = None if success else thread.bridge
+            if success:
+                # Future saves only need the verified revision and digests.
+                # Do not retain the readback JSON/embedded image per baseline.
+                outcome.checkpoint = None
+                outcome.snapshot_checkpoint = None
             thread.deleteLater()
-            if not success:
-                logger.warning("Annotation save incomplete: %s", thread.error)
-            widget.empty_annotation_controller.refresh_action()
-            self.finished.emit(success)
+        self.task_finished.emit(snapshot.image_path, snapshot.generation, success)
+        if success:
+            self._start_next()
+            if (self.widget.dirty and self.widget._config["auto_save"]
+                    and not self.current_is_durable
+                    and self.available() and not self.full):
+                self.request(self.widget.get_label_file(), "AUTO_SAVE")
+                self._start_next()
+        self._prune_baselines()
+        self.widget.empty_annotation_controller.refresh_action()
+        if not self.pending:
+            self.finished.emit(success and not self.paused)
 
-    def _apply_outcome(self, thread, same_identity, success):
+    def _apply_outcome(self, thread, current, success):
         widget = self.widget
         snapshot, outcome = thread.snapshot, thread.bridge
-        if same_identity:
+        controller = widget.empty_annotation_controller
+        if current:
             bridge = widget.annotation_commit_bridge
-            bridge._pending_commit = outcome.pending_commit
-            bridge.loaded_save_target = outcome.loaded_save_target
+            bridge._pending_commit = copy.deepcopy(outcome.pending_commit)
+            bridge.loaded_save_target = dict(outcome.loaded_save_target)
             widget._loaded_label_path = outcome.widget._loaded_label_path
-            widget._loaded_label_document_digest = (
-                outcome.widget._loaded_label_document_digest
-            )
-            widget.auto_labeling_commit_blocked = (
-                outcome.widget.auto_labeling_commit_blocked
-            )
-            widget.auto_labeling_commit_error = (
-                outcome.widget.auto_labeling_commit_error
-            )
+            widget._loaded_label_document_digest = outcome.widget._loaded_label_document_digest
+            widget.auto_labeling_commit_blocked = outcome.widget.auto_labeling_commit_blocked
+            widget.auto_labeling_commit_error = outcome.widget.auto_labeling_commit_error
             if thread.label_file is not None:
                 widget.label_file = thread.label_file
-            if success:
-                widget.add_recent_file(snapshot.label_path)
-                items = widget.file_list_widget.findItems(
-                    snapshot.image_path, QtCore.Qt.MatchExactly
+            if success and outcome.checkpoint is not None:
+                # Project the checkpoint for its image even if another is displayed.
+                image_path, result, observation = outcome.checkpoint
+                context = widget.auto_labeling_host_context
+                project = context.annotation_display_snapshot_from_checkpoint
+                display = project(
+                    result[1], observation.presence, observation.document_digest,
+                    observation.semantic_digest,
                 )
-                for item in items:
-                    item.setCheckState(QtCore.Qt.Checked)
-                if outcome.checkpoint is not None:
-                    bridge._display_checkpoint(*outcome.checkpoint)
+                display["signature"] = thread.display_signature
+                controller.accept_checkpoint(context, image_path, display)
+            if success and widget._annotation_edit_generation == snapshot.generation:
                 widget.set_clean()
                 widget.status("标注已保存")
             else:
                 widget.dirty = True
                 widget.actions.save.setEnabled(True)
-                widget.empty_annotation_controller.set_row_status(
-                    snapshot.image_path, "save_failed"
-                )
-                widget.status(
-                    "标注未保存，请重试："
-                    + str(thread.error or "保存期间标注已变化")
-                )
+                widget.status("有新修改待保存" if success else
+                              "标注保存失败，后续保存已暂停，请重试：" + str(thread.error))
+        if success and not current and outcome.checkpoint is not None:
+            image_path, result, observation = outcome.checkpoint
+            context = widget.auto_labeling_host_context
+            display = context.annotation_display_snapshot_from_checkpoint(
+                result[1], observation.presence, observation.document_digest,
+                observation.semantic_digest,
+            )
+            controller.accept_checkpoint(context, image_path, display)
+        if success:
+            widget.add_recent_file(snapshot.label_path)
+            for item in widget.file_list_widget.findItems(
+                    snapshot.image_path, QtCore.Qt.MatchExactly):
+                item.setCheckState(QtCore.Qt.Checked)
+            if any(s.image_path == snapshot.image_path for s in self.queue):
+                controller.set_row_status(snapshot.image_path, "saving")
+        else:
+            controller.set_row_status(snapshot.image_path, "save_failed")
+            widget.actions.save.setEnabled(True)
+            if not current:
+                widget.status("保存失败：" + os.path.basename(snapshot.image_path)
+                              + "；队列已暂停，点击保存重试")

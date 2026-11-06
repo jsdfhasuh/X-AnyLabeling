@@ -26,6 +26,7 @@ from anylabeling.services.auto_labeling import (
 )
 from anylabeling.views.labeling.chatbot.style import ChatbotDialogStyle
 from anylabeling.views.labeling.logger import logger
+from anylabeling.views.labeling.utils.interaction_performance import span, timed
 from anylabeling.views.labeling.utils.style import (
     get_lineedit_style,
     get_double_spinbox_style,
@@ -88,6 +89,7 @@ class AutoLabelingWidget(QWidget):
         "remote_task_select_combobox",
     ]
 
+    @timed("labeling.open.auto_labeling_widget")
     def __init__(self, parent):
         super().__init__()
         self.parent = parent
@@ -95,7 +97,8 @@ class AutoLabelingWidget(QWidget):
         self.prediction_runner = None
         self._fast_run_session = None
         current_dir = os.path.dirname(__file__)
-        uic.loadUi(os.path.join(current_dir, "auto_labeling.ui"), self)
+        with span("labeling.open.auto_labeling_ui"):
+            uic.loadUi(os.path.join(current_dir, "auto_labeling.ui"), self)
 
         self.button_continuous_run = QPushButton(
             auto_labeling_text_v1("continuous_entry"), self
@@ -121,7 +124,8 @@ class AutoLabelingWidget(QWidget):
         self.set_pending_review_count(0)
 
         self.skip_auto_prediction = False
-        self.model_manager = ModelManager()
+        with span("labeling.open.model_manager"):
+            self.model_manager = ModelManager()
         self.model_manager.new_model_status.connect(self.on_new_model_status)
         self.new_model_selected.connect(self.model_manager.load_model)
         self.new_custom_model_selected.connect(
@@ -472,7 +476,7 @@ class AutoLabelingWidget(QWidget):
         return run_all_images(self.parent)
 
     def open_continuous_auto_labeling(self, initial_delay=0.0):
-        if getattr(self.parent, "annotation_save_pending", False):
+        if getattr(self.parent, "annotation_save_blocked", False):
             return False
         if self._fast_run_session is not None:
             self.model_manager.new_model_status.emit(
@@ -864,7 +868,7 @@ class AutoLabelingWidget(QWidget):
 
     def run_prediction(self):
         """Run prediction"""
-        if getattr(self.parent, "annotation_save_pending", False):
+        if getattr(self.parent, "annotation_save_blocked", False):
             return
         if self.parent.filename is not None:
             if (
@@ -888,7 +892,7 @@ class AutoLabelingWidget(QWidget):
 
     def run_vl_prediction(self):
         """Run visual-language prediction"""
-        if getattr(self.parent, "annotation_save_pending", False):
+        if getattr(self.parent, "annotation_save_blocked", False):
             return
         if self.parent.filename is not None and self.edit_text:
             self.model_manager.set_auto_labeling_marks([])
@@ -1069,7 +1073,7 @@ class AutoLabelingWidget(QWidget):
             getattr(self, widget).hide()
 
     def on_new_marks(self, marks):
-        if getattr(self.parent, "annotation_save_pending", False):
+        if getattr(self.parent, "annotation_save_blocked", False):
             return
         """Handle new marks"""
         self.model_manager.set_auto_labeling_marks(marks)

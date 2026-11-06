@@ -4,6 +4,19 @@ from contextlib import nullcontext
 from functools import wraps
 
 
+def get_diagnostics():
+    try:
+        from project__func import interaction_diagnostics
+    except ImportError:
+        return None
+    return interaction_diagnostics
+
+
+def span(stage):
+    diagnostics = get_diagnostics()
+    return diagnostics.span(stage) if diagnostics is not None else nullcontext()
+
+
 def timed(stage):
     def decorate(function):
         @wraps(function)

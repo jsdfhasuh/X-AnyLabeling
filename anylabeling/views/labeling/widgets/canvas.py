@@ -1,6 +1,7 @@
 """This module defines Canvas widget - the core component for drawing image labels"""
 
 import math
+import time
 from copy import deepcopy
 from PyQt5 import QtCore, QtGui, QtWidgets
 from PyQt5.QtCore import Qt, QTimer
@@ -12,6 +13,7 @@ from anylabeling.views.labeling.utils.colormap import label_colormap
 from .. import utils
 from .. import pose_config as pose_config_utils
 from ..shape import Shape
+from ..utils.interaction_performance import get_diagnostics
 
 CURSOR_DEFAULT = QtCore.Qt.ArrowCursor
 CURSOR_POINT = QtCore.Qt.PointingHandCursor
@@ -570,7 +572,7 @@ class Canvas(
 
         prev_hover_shape = self.h_hape
         self.prev_move_point = pos
-        self.repaint()
+        self.update()
 
         # Handle auto decode mode
         if (
@@ -653,12 +655,12 @@ class Canvas(
             if self.selected_shapes_copy and self.prev_point:
                 self.override_cursor(CURSOR_MOVE)
                 self.bounded_move_shapes(self.selected_shapes_copy, pos)
-                self.repaint()
+                self.update()
             elif self.selected_shapes:
                 self.selected_shapes_copy = [
                     s.copy() for s in self.selected_shapes
                 ]
-                self.repaint()
+                self.update()
             return
 
         # Polygon/Vertex moving.
@@ -667,7 +669,7 @@ class Canvas(
                 self.is_move_editing = False
                 try:
                     self.bounded_move_vertex(pos)
-                    self.repaint()
+                    self.update()
                     self.moving_shape = True
                 except IndexError:
                     return
@@ -680,7 +682,7 @@ class Canvas(
             elif self.selected_shapes and self.prev_point:
                 self.override_cursor(CURSOR_MOVE)
                 self.bounded_move_shapes(self.selected_shapes, pos)
-                self.repaint()
+                self.update()
                 self.moving_shape = True
                 if self.selected_shapes[-1].shape_type == "rectangle":
                     p1 = self.selected_shapes[-1][0]
@@ -706,7 +708,7 @@ class Canvas(
                         Qt.Vertical,
                         1,
                     )
-                    self.repaint()
+                    self.update()
             return
 
         if self.editing() and self.is_move_editing:
@@ -714,7 +716,7 @@ class Canvas(
             if self.selected_vertex():
                 try:
                     self.bounded_move_vertex(pos)
-                    self.repaint()
+                    self.update()
                     self.moving_shape = True
                 except IndexError:
                     return
@@ -1871,6 +1873,35 @@ class Canvas(
 
     # QT Overload
     def paintEvent(self, event):  # noqa: C901
+        trace = getattr(self, "_annotation_load_trace", None)
+        opening_started = getattr(self, "_labeling_open_started_at", None)
+        diagnostics = (
+            get_diagnostics()
+            if trace or opening_started is not None
+            else None
+        )
+        if diagnostics is None:
+            return self._paint_event(event)
+        if trace:
+            with diagnostics.request_scope(trace):
+                with diagnostics.span("annotation.load.paint"):
+                    self._paint_event(event)
+                diagnostics.milestone("annotation.load.paint_finished")
+            self._annotation_load_trace = None
+        else:
+            self._paint_event(event)
+        if (
+            opening_started is not None
+            and self.pixmap is not None
+            and not self.pixmap.isNull()
+        ):
+            diagnostics.record(
+                "labeling.open.first_image_painted",
+                (time.perf_counter() - opening_started) * 1000,
+            )
+            self._labeling_open_started_at = None
+
+    def _paint_event(self, event):  # noqa: C901
         """Paint event for canvas"""
         if (
             self.pixmap is None

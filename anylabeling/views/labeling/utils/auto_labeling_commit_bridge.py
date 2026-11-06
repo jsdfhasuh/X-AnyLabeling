@@ -65,6 +65,15 @@ class AnnotationCommitBridgeV1:
             self.loaded_save_target = self._target(self.widget.filename)
         return current
 
+    def bind_prepared_label(self, label_path, current, target):
+        """Apply a worker-verified baseline without reading storage in Qt."""
+        self.widget._loaded_label_path = label_path
+        self.widget._loaded_label_document_digest = current.document_digest
+        self.loaded_save_target = dict(target)
+        controller = getattr(self.widget, "empty_annotation_controller", None)
+        if controller is not None:
+            controller.invalidate_status()
+
     def pre_document_digest(self, label_path):
         if self._pending_commit is not None:
             raise AnnotationCommitBridgeError(
@@ -89,7 +98,7 @@ class AnnotationCommitBridgeV1:
         )
 
     def _target(self, image_path):
-        if getattr(self.widget, "annotation_save_pending", False):
+        if getattr(self.widget, "annotation_save_blocked", False):
             raise AnnotationCommitBridgeError("annotation_save_pending")
         context = getattr(self.widget, "auto_labeling_host_context", None)
         if context is not None and hasattr(context, "annotation_item_store"):
@@ -145,7 +154,7 @@ class AnnotationCommitBridgeV1:
         return None if target is None else target["label_path"]
 
     def persistence_scope(self):
-        if getattr(self.widget, "annotation_save_pending", False):
+        if getattr(self.widget, "annotation_save_blocked", False):
             raise AnnotationCommitBridgeError("annotation_save_pending")
         context = getattr(self.widget, "auto_labeling_host_context", None)
         scope = getattr(context, "annotation_save_scope", None)
@@ -557,7 +566,7 @@ class AnnotationCommitBridgeV1:
             raise
 
     def integrity_refresh(self):
-        if getattr(self.widget, "annotation_save_pending", False):
+        if getattr(self.widget, "annotation_save_blocked", False):
             raise AnnotationCommitBridgeError("annotation_save_pending")
         if not getattr(self.widget, "auto_labeling_commit_blocked", False):
             return None

@@ -33,6 +33,7 @@ from .auto_labeling_contracts import (
     validate_image_input_snapshot_v1,
 )
 from .image import decode_image_for_labeling
+from .interaction_performance import span
 
 
 WRITE_POLICIES_V1 = frozenset(
@@ -781,8 +782,9 @@ def atomic_write_label_document(
                     indent=2,
                     allow_nan=False,
                 )
-                stream.flush()
-                os.fsync(stream.fileno())
+                with span("annotation.label.flush"):
+                    stream.flush()
+                    os.fsync(stream.fileno())
             latest = resolve_existing_label(path)
             if latest.presence == ANNOTATION_PRESENCE_INVALID:
                 raise LabelConflictError("invalid_existing_label")

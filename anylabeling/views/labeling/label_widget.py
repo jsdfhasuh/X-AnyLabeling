@@ -64,6 +64,7 @@ from .utils.auto_labeling_commit_bridge import (
 from .utils.auto_labeling_i18n import auto_labeling_text_v1, review_text_v1
 from .utils.empty_annotation import EmptyAnnotationController
 from .utils.annotation_save import AnnotationSaveController
+from .utils.annotation_load import AnnotationLoadController
 from .utils.interaction_performance import timed
 from .widgets.annotation_progress import AnnotationProgressBanner
 from .widgets import (
@@ -106,6 +107,7 @@ class LabelingWidget(LabelDialog):
     next_files_changed = QtCore.pyqtSignal(list)
     annotation_changed = QtCore.pyqtSignal()
 
+    @timed("labeling.open.label_widget")
     def __init__(  # noqa: C901
         self,
         parent=None,
@@ -199,6 +201,7 @@ class LabelingWidget(LabelDialog):
         self.annotation_commit_bridge = AnnotationCommitBridgeV1(self)
         self._annotation_edit_generation = 0
         self.annotation_save_controller = AnnotationSaveController(self)
+        self.annotation_load_controller = AnnotationLoadController(self)
 
         self._no_selection_slot = False
         self._copied_shapes = None
@@ -2614,12 +2617,13 @@ class LabelingWidget(LabelDialog):
         self._annotation_edit_generation = (
             getattr(self, "_annotation_edit_generation", 0) + 1
         )
-        if getattr(self, "annotation_save_pending", False):
-            self.dirty = True
-            return
         controller = getattr(self, "empty_annotation_controller", None)
         if controller is not None:
-            controller.invalidate_status()
+            saver = getattr(self, "annotation_save_controller", None)
+            if saver is not None and saver.available():
+                controller.set_row_status(self.filename, "unsaved")
+            else:
+                controller.invalidate_status()
         # Even if we autosave the file, we keep the ability to undo
         self.actions.undo.setEnabled(self.canvas.is_shape_restorable)
 
@@ -2665,8 +2669,10 @@ class LabelingWidget(LabelDialog):
             title = f"{title} - {basename} [{current_index}/{total_count}]"
         self.parent.parent.setWindowTitle(title)
 
-    def set_clean(self):
-        if getattr(self, "annotation_save_pending", False):
+    def set_clean(self, *, _loaded=False):
+        controller = getattr(self, "annotation_save_controller", None)
+        if (not _loaded and self.annotation_save_blocked
+                and not controller.current_is_durable):
             return
         self.dirty = False
         controller = getattr(self, "empty_annotation_controller", None)
@@ -2725,8 +2731,8 @@ class LabelingWidget(LabelDialog):
     def status(self, message, delay=5000):
         self.statusBar().showMessage(message, delay)
 
-    def reset_state(self):
-        if self.annotation_save_pending:
+    def reset_state(self, *, _for_load=False):
+        if self.annotation_save_blocked and not _for_load:
             return False
         self.label_list.clear()
         self.filename = None
@@ -2797,7 +2803,7 @@ class LabelingWidget(LabelDialog):
 
     # Callbacks
     def undo_shape_edit(self):
-        if self.annotation_save_pending:
+        if not self.annotation_edit_allowed:
             return
         self.canvas.restore_shape()
         self.label_list.clear()
@@ -2856,6 +2862,8 @@ class LabelingWidget(LabelDialog):
         clipboard.setText(coordinates_str)
 
     def union_selection(self):
+        if not self.annotation_edit_allowed:
+            return
         selected_shapes = list(self.canvas.selected_shapes)
         if len(selected_shapes) < 2:
             return
@@ -3315,6 +3323,8 @@ class LabelingWidget(LabelDialog):
         return False
 
     def batch_edit_labels(self, shapes):
+        if not self.annotation_edit_allowed:
+            return
         if not self._batch_edit_warning_shown:
             reply = QtWidgets.QMessageBox.question(
                 self,
@@ -3397,7 +3407,7 @@ class LabelingWidget(LabelDialog):
         self.update_gid_box()
 
     def edit_label(self, item=None):
-        if self.annotation_save_pending:
+        if not self.annotation_edit_allowed:
             return
         if item and not isinstance(item, LabelListWidgetItem):
             raise TypeError("item must be LabelListWidgetItem type")
@@ -3497,6 +3507,13 @@ class LabelingWidget(LabelDialog):
             return
         item = items[0]
 
+        loader = self.annotation_load_controller
+        if loader.available():
+            filename = str(item.text())
+            self._restore_annotation_file_selection()
+            self.request_load_file(filename)
+            return
+
         if not self.may_continue():
             return
 
@@ -3518,6 +3535,8 @@ class LabelingWidget(LabelDialog):
                     self.scroll_area.setWidget(self.grid_layout_container)
 
     def attribute_selection_changed(self, i, property, combo):
+        if not self.annotation_edit_allowed:
+            return
         selected_option = combo.currentText()
         if i < len(self.canvas.shapes):
             if not self.canvas.shapes[i].attributes:
@@ -3526,6 +3545,8 @@ class LabelingWidget(LabelDialog):
             self.save_attributes(self.canvas.shapes)
 
     def attribute_radio_changed(self, i, property, option, checked):
+        if not self.annotation_edit_allowed:
+            return
         if checked and i < len(self.canvas.shapes):
             if not self.canvas.shapes[i].attributes:
                 self.canvas.shapes[i].attributes = {}
@@ -3843,6 +3864,13 @@ class LabelingWidget(LabelDialog):
             self.scroll_area.setVisible(False)
 
     def save_attributes(self, _shapes):
+        if not self.annotation_edit_allowed:
+            return False
+        if self.annotation_save_controller.available():
+            self.set_dirty()
+            if self._config["auto_save"]:
+                return True
+            return self.request_save_file()
         filename = osp.splitext(self.image_path)[0] + ".json"
         if self.output_dir:
             label_file_without_path = osp.basename(filename)
@@ -4186,6 +4214,17 @@ class LabelingWidget(LabelDialog):
         controller = getattr(self, "annotation_save_controller", None)
         return controller is not None and controller.pending
 
+    @property
+    def annotation_edit_allowed(self):
+        controller = getattr(self, "annotation_save_controller", None)
+        return (controller is None or not controller.available()
+                or controller.edit_allowed)
+
+    @property
+    def annotation_save_blocked(self):
+        controller = getattr(self, "annotation_save_controller", None)
+        return controller is not None and controller.has_work
+
     def annotation_save_payload(self, filename):
         # Get current shapes
         # Excluding auto labeling special shapes
@@ -4217,7 +4256,7 @@ class LabelingWidget(LabelDialog):
     @timed("annotation.save")
     def save_labels(self, filename, writer_kind="MANUAL_SAVE"):
         """Synchronous compatibility API; True always means durable success."""
-        if getattr(self, "annotation_save_pending", False):
+        if getattr(self, "annotation_save_blocked", False):
             return False
         label_file = LabelFile()
         try:
@@ -4287,7 +4326,7 @@ class LabelingWidget(LabelDialog):
             return False
 
     def duplicate_selected_shape(self):
-        if self.annotation_save_pending:
+        if not self.annotation_edit_allowed:
             return
         added_shapes = self.canvas.duplicate_selected_shapes()
         self.label_list.clearSelection()
@@ -4297,7 +4336,7 @@ class LabelingWidget(LabelDialog):
 
     @timed("annotation.paste")
     def paste_selected_shape(self, _value=False):
-        if self.annotation_save_pending:
+        if not self.annotation_edit_allowed:
             return
         if self._config["system_clipboard"]:
             clipboard = QtWidgets.QApplication.clipboard()
@@ -4950,11 +4989,47 @@ class LabelingWidget(LabelDialog):
         if next_files:
             self.next_files_changed.emit(next_files)
 
+    def _restore_annotation_file_selection(self):
+        row = self.fn_to_index.get(str(self.filename))
+        if row is not None:
+            with QtCore.QSignalBlocker(self.file_list_widget):
+                self.file_list_widget.setCurrentRow(row)
+
+    def request_load_file(self, filename):
+        """UI entry: request identity means accepted, not already loaded."""
+        if self.annotation_load_controller.available():
+            return self.annotation_load_controller.request(filename)
+        return self.load_file(filename)
+
+    def _request_relative_annotation_load(self, offset):
+        loader = self.annotation_load_controller
+        current = loader.target or self.filename
+        if not self.image_list:
+            return None
+        index = self.fn_to_index.get(str(current), -1)
+        index = max(0, min(len(self.image_list) - 1, index + offset))
+        return self.request_load_file(self.image_list[index])
+
+    def _request_filtered_annotation_load(self, step, checked):
+        loader = self.annotation_load_controller
+        current = loader.target or self.filename
+        index = self.fn_to_index.get(str(current), -1)
+        end = len(self.image_list) if step > 0 else -1
+        state = Qt.Checked if checked else Qt.Unchecked
+        for row in range(index + step, end, step):
+            if self.file_list_widget.item(row).checkState() == state:
+                return self.request_load_file(self.image_list[row])
+        return None
+
     @timed("annotation.load")
-    def load_file(self, filename=None):  # noqa: C901
+    def load_file(self, filename=None, *, _prepared=None):  # noqa: C901
         """Load the specified file, or the last opened file if None."""
-        if self.annotation_save_pending:
+        if self.annotation_save_blocked and _prepared is None:
             return False
+
+        loader = getattr(self, "annotation_load_controller", None)
+        if _prepared is None and loader is not None:
+            loader.invalidate()
 
         # NOTE(jack): Does we need to save the config here?
         # save_config(self._config)
@@ -4970,11 +5045,21 @@ class LabelingWidget(LabelDialog):
             self.file_list_widget.currentRow()
             != self.fn_to_index[str(filename)]
         ):
-            self.file_list_widget.setCurrentRow(
-                self.fn_to_index[str(filename)]
-            )
-            self.file_list_widget.repaint()
-            return False
+            if _prepared is not None or (loader is not None and loader.available()):
+                with QtCore.QSignalBlocker(self.file_list_widget):
+                    self.file_list_widget.setCurrentRow(
+                        self.fn_to_index[str(filename)]
+                    )
+            else:
+                self.file_list_widget.setCurrentRow(
+                    self.fn_to_index[str(filename)]
+                )
+                self.file_list_widget.repaint()
+                if loader is not None and loader.available():
+                    # Synchronous callers retain their completion contract.
+                    loader.invalidate()
+                else:
+                    return False
 
         previous_view = None
         if (
@@ -4991,12 +5076,12 @@ class LabelingWidget(LabelDialog):
                 },
             )
 
-        self.reset_state()
+        self.reset_state(_for_load=_prepared is not None)
         self.canvas.setEnabled(False)
         if filename is None:
             filename = self.settings.value("filename", "")
         filename = str(filename)
-        if not QtCore.QFile.exists(filename):
+        if _prepared is None and not QtCore.QFile.exists(filename):
             self.error_message(
                 self.tr("Error opening file"),
                 self.tr("No such file: <b>%s</b>") % filename,
@@ -5010,7 +5095,25 @@ class LabelingWidget(LabelDialog):
             image_dir = osp.dirname(filename)
             label_file_without_path = osp.basename(label_file)
             label_file = self.output_dir + "/" + label_file_without_path
-        if QtCore.QFile.exists(label_file) and LabelFile.is_label_file(
+        if _prepared is not None:
+            label_file = _prepared.label_path
+            self.label_file = _prepared.label_file
+            if self.label_file is not None:
+                self.label_file.shapes = [
+                    Shape().load_from_dict(shape)
+                    for shape in self.label_file.shapes
+                ]
+            self.image_data = _prepared.image_data
+            self.image_path = filename
+            self.other_data = (
+                self.label_file.other_data if self.label_file else {}
+            )
+            self.shape_text_edit.textChanged.disconnect()
+            self.shape_text_edit.setPlainText(
+                self.other_data.get("description", "")
+            )
+            self.shape_text_edit.textChanged.connect(self.shape_text_changed)
+        elif QtCore.QFile.exists(label_file) and LabelFile.is_label_file(
             label_file
         ):
             try:
@@ -5054,7 +5157,10 @@ class LabelingWidget(LabelDialog):
         # - qt.gui.icc: fromIccProfile: failed minimal tag size sanity
         # - qt.gui.icc: fromIccProfile: invalid tag offset alignment
         try:
-            image = utils.decode_image_for_labeling(self.image_data)
+            image = (
+                _prepared.image if _prepared is not None
+                else utils.decode_image_for_labeling(self.image_data)
+            )
         except (TypeError, ValueError):
             formats = [
                 f"*.{fmt.data().decode()}"
@@ -5109,8 +5215,15 @@ class LabelingWidget(LabelDialog):
             if self.label_file.flags is not None:
                 flags.update(self.label_file.flags)
         self.load_flags(flags)
-        self.annotation_commit_bridge.record_loaded_label(label_file)
+        if _prepared is not None:
+            self.annotation_commit_bridge.bind_prepared_label(
+                label_file, _prepared.current, _prepared.target
+            )
+        else:
+            self.annotation_commit_bridge.record_loaded_label(label_file)
 
+        if _prepared is not None and _prepared.draft is None:
+            self._annotation_edit_generation += 1
         # load shapes
         if self._config["keep_prev"] and self.no_shape():
             self.load_shapes(
@@ -5119,7 +5232,7 @@ class LabelingWidget(LabelDialog):
             self.set_dirty()
             self.update_progress_title()
         else:
-            self.set_clean()
+            self.set_clean(_loaded=_prepared is not None)
         self.canvas.setEnabled(True)
         # set zoom values
         is_initial_load = not self.zoom_values
@@ -5141,7 +5254,8 @@ class LabelingWidget(LabelDialog):
         )
         # set brightness contrast values
         self.brightness_contrast_dialog.update_image(
-            utils.img_data_to_pil(self.image_data)
+            _prepared.pil_image if _prepared is not None
+            else utils.img_data_to_pil(self.image_data)
         )
 
         brightness, contrast = self.brightness_contrast_values.get(
@@ -5177,6 +5291,13 @@ class LabelingWidget(LabelDialog):
         if self.compare_view_manager.is_active():
             self.compare_view_manager.load_compare_for_file(self.filename)
 
+        if _prepared is not None:
+            self.annotation_save_controller.restore_loaded(_prepared.draft)
+            if _prepared.display is not None and not self.dirty:
+                self.empty_annotation_controller.accept_checkpoint(
+                    self.auto_labeling_host_context, self.filename,
+                    _prepared.display,
+                )
         return True
 
     # QT Overload
@@ -5228,8 +5349,9 @@ class LabelingWidget(LabelDialog):
         return w / self.canvas.pixmap.width()
 
     # QT Overload
+    @timed("labeling.open.bind_context")
     def set_auto_labeling_host_context(self, context):
-        if getattr(self, "annotation_save_pending", False):
+        if getattr(self, "annotation_save_blocked", False):
             return False
         context = validate_auto_labeling_host_context(context)
         self.auto_labeling_host_context = context
@@ -5260,7 +5382,7 @@ class LabelingWidget(LabelDialog):
 
     def refresh_auto_labeling_pending_review_counts(self, image_id=None):
         """Apply host-owned Review counts without trusting process-local totals."""
-        if getattr(self, "annotation_save_pending", False):
+        if getattr(self, "annotation_save_blocked", False):
             return
 
         context = getattr(self, "auto_labeling_host_context", None)
@@ -5291,7 +5413,7 @@ class LabelingWidget(LabelDialog):
 
     def start_auto_labeling_review(self, client=None):
         """Open staged review without loading a model or creating a run."""
-        if getattr(self, "annotation_save_pending", False):
+        if getattr(self, "annotation_save_blocked", False):
             return False
 
         if self._auto_labeling_audit_session is not None:
@@ -5317,7 +5439,7 @@ class LabelingWidget(LabelDialog):
 
     def open_auto_labeling_review(self):
         """Open current Session review or request a historical review Session."""
-        if getattr(self, "annotation_save_pending", False):
+        if getattr(self, "annotation_save_blocked", False):
             return False
 
         if self._auto_labeling_audit_session is not None:
@@ -5558,7 +5680,7 @@ class LabelingWidget(LabelDialog):
         return True
 
     def clear_auto_labeling_host_context(self):
-        if getattr(self, "annotation_save_pending", False):
+        if getattr(self, "annotation_save_blocked", False):
             return False
         context = self.auto_labeling_host_context
         self.auto_labeling_host_context = None
@@ -5638,10 +5760,14 @@ class LabelingWidget(LabelDialog):
         self.import_dropped_image_files(items)
 
     def load_recent(self, filename):
+        if self.annotation_load_controller.available():
+            return self.request_load_file(filename)
         if self.may_continue():
             self.load_file(filename)
 
     def open_checked_image(self, end_index, step, load=True):
+        if load and self.annotation_load_controller.available():
+            return self._request_filtered_annotation_load(step, True)
         if not self.may_continue():
             return
         current_index = self.fn_to_index[str(self.filename)]
@@ -5653,6 +5779,10 @@ class LabelingWidget(LabelDialog):
                 break
 
     def open_prev_unchecked_image(self):
+        if self.annotation_load_controller.available():
+            return self._request_filtered_annotation_load(
+                -1, self._config["switch_to_checked"]
+            )
         if self._config["switch_to_checked"]:
             self.open_checked_image(-1, -1)
             return
@@ -5673,6 +5803,10 @@ class LabelingWidget(LabelDialog):
                 break
 
     def open_next_unchecked_image(self, _value=False):
+        if self.annotation_load_controller.available():
+            return self._request_filtered_annotation_load(
+                1, self._config["switch_to_checked"]
+            )
         if self._config["switch_to_checked"]:
             self.open_checked_image(self.file_list_widget.count(), 1)
             return
@@ -5695,6 +5829,8 @@ class LabelingWidget(LabelDialog):
     def open_prev_image(self, _value=False):
         if getattr(self, "auto_labeling_audit_active", False):
             return False
+        if self.annotation_load_controller.available():
+            return self._request_relative_annotation_load(-1)
         if not self.may_continue():
             return
 
@@ -5713,6 +5849,8 @@ class LabelingWidget(LabelDialog):
     def open_next_image(self, _value=False, load=True):
         if getattr(self, "auto_labeling_audit_active", False):
             return False
+        if load and self.annotation_load_controller.available():
+            return self._request_relative_annotation_load(1)
         if not self.may_continue():
             return
 
@@ -5806,7 +5944,7 @@ class LabelingWidget(LabelDialog):
         return self.save_file(background=self.annotation_save_controller.available())
 
     def save_file(self, _value=False, *, background=False):
-        if getattr(self, "annotation_save_pending", False):
+        if getattr(self, "annotation_save_blocked", False) and not background:
             return False
         assert not self.image.isNull(), "cannot save empty image"
         if not background and getattr(self, "auto_labeling_commit_blocked", False):
@@ -5889,7 +6027,7 @@ class LabelingWidget(LabelDialog):
         return filename
 
     def _save_file(self, filename, *, background=False):
-        if getattr(self, "annotation_save_pending", False):
+        if getattr(self, "annotation_save_blocked", False) and not background:
             return False
         if filename and background:
             self.annotation_save_controller.request(filename, "MANUAL_SAVE")
@@ -5971,7 +6109,7 @@ class LabelingWidget(LabelDialog):
         return image_file
 
     def delete_file(self):
-        if getattr(self, "annotation_save_pending", False):
+        if getattr(self, "annotation_save_blocked", False):
             return False
         mb = QtWidgets.QMessageBox
         if self._config.get("keep_prev", False):
@@ -6113,12 +6251,16 @@ class LabelingWidget(LabelDialog):
     def has_label_file(self):
         if self.filename is None:
             return False
+        controller = getattr(self, "annotation_save_controller", None)
+        if (controller is not None and controller.available()
+                and self._loaded_label_document_digest is not None):
+            return self._loaded_label_document_digest != "MISSING"
 
         label_file = self.get_label_file()
         return osp.exists(label_file)
 
     def may_continue(self):
-        if getattr(self, "annotation_save_pending", False):
+        if getattr(self, "annotation_save_blocked", False):
             return False
         save_controller = getattr(self, "annotation_save_controller", None)
         if (getattr(self, "auto_labeling_commit_blocked", False)
@@ -6180,7 +6322,7 @@ class LabelingWidget(LabelDialog):
             self.update_navigator_shapes()
 
     def remove_selected_point(self):
-        if self.annotation_save_pending:
+        if not self.annotation_edit_allowed:
             return
         self.canvas.remove_selected_point()
         self.canvas.update()
@@ -6194,7 +6336,7 @@ class LabelingWidget(LabelDialog):
                     action.setEnabled(False)
 
     def delete_selected_shape(self):
-        if self.annotation_save_pending:
+        if not self.annotation_edit_allowed:
             return
         selected_shapes = list(self.canvas.selected_shapes)
         pose_keypoints = self._pose_keypoints_for_selected_rectangles(
@@ -6223,6 +6365,8 @@ class LabelingWidget(LabelDialog):
                     action.setEnabled(False)
 
     def copy_shape(self):
+        if not self.annotation_edit_allowed:
+            return
         self.canvas.end_move(copy=True)
         for shape in self.canvas.selected_shapes:
             self.add_label(shape)
@@ -6230,6 +6374,8 @@ class LabelingWidget(LabelDialog):
         self.set_dirty()
 
     def move_shape(self):
+        if not self.annotation_edit_allowed:
+            return
         self.canvas.end_move(copy=False)
         self.set_dirty()
 
@@ -6265,7 +6411,7 @@ class LabelingWidget(LabelDialog):
         return lst
 
     def import_dropped_image_files(self, image_files):
-        if self.annotation_save_pending:
+        if self.annotation_save_blocked:
             return False
         extensions = [
             f".{fmt.data().decode().lower()}"
@@ -6311,7 +6457,7 @@ class LabelingWidget(LabelDialog):
             self.async_exif_scanner.start_scan(valid_files)
 
     def import_image_folder(self, dirpath, pattern=None, load=True):
-        if self.annotation_save_pending:
+        if self.annotation_save_blocked:
             return False
         if not self.may_continue() or not dirpath:
             return
@@ -6383,7 +6529,7 @@ class LabelingWidget(LabelDialog):
     @pyqtSlot()
     def new_shapes_from_auto_labeling(self, auto_labeling_result):
         """Apply auto labeling results to the current image."""
-        if self.annotation_save_pending:
+        if self.annotation_save_blocked:
             self.status("正在保存标注，本次推理结果未应用")
             return
         if not self.image or not self.image_path:
@@ -6644,6 +6790,8 @@ class LabelingWidget(LabelDialog):
             self.set_dirty()
 
     def shape_text_changed(self):
+        if not self.annotation_edit_allowed:
+            return
         description = self.shape_text_edit.toPlainText()
         if self.canvas.current is not None:
             self.canvas.current.description = description
@@ -6688,12 +6836,25 @@ class LabelingWidget(LabelDialog):
         self.shape_text_label.setFont(font)
 
     def group_selected_shapes(self):
+        if not self.annotation_edit_allowed:
+            return
         self.canvas.group_selected_shapes()
-        self.set_dirty()
-        self.load_file(self.filename)
+        self._refresh_grouped_shapes()
 
     def ungroup_selected_shapes(self):
+        if not self.annotation_edit_allowed:
+            return
         self.canvas.ungroup_selected_shapes()
+        self._refresh_grouped_shapes()
+
+    def _refresh_grouped_shapes(self):
+        if self.annotation_save_controller.available():
+            selected = list(self.canvas.selected_shapes)
+            self.label_list.clear()
+            self.load_shapes(self.canvas.shapes, update_last_label=False)
+            self.shape_selection_changed(selected)
+            self.set_dirty()
+            return
         self.set_dirty()
         self.load_file(self.filename)
 
