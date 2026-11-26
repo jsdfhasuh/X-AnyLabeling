@@ -39,11 +39,11 @@ class _StatusResult(QtCore.QObject):
 
 
 class _StatusRead(QtCore.QRunnable):
-    def __init__(self, context, image_id, token, cached):
+    def __init__(self, context, image_id, token, cached, result):
         super().__init__()
         self.context, self.image_id = context, image_id
         self.token, self.cached = token, cached
-        self.result = _StatusResult()
+        self.result = result
 
     def run(self):
         value = error = None
@@ -112,6 +112,12 @@ class EmptyAnnotationController(QtCore.QObject):
         self._version = 0
         self._cache = None
         self._cache_key = None
+        # Keep the sender alive across reads. A worker can still be returning
+        # from emit() when the GUI handles its queued result.
+        self._status_result = _StatusResult()
+        self._status_result.ready.connect(
+            self._status_ready, QtCore.Qt.QueuedConnection
+        )
         self._status_task = None
         self._pending_status = None
         self._validate_scheduled = False
@@ -376,9 +382,16 @@ class EmptyAnnotationController(QtCore.QObject):
         items = self.widget.file_list_widget.findItems(
             path, QtCore.Qt.MatchExactly
         )
+        saver = getattr(self.widget, "annotation_save_controller", None)
+        failed = getattr(saver, "last_failed_snapshot", None)
+        if failed is not None and failed.image_path == path:
+            status = "save_failed"
+            tooltip = saver.failure_message
+        else:
+            tooltip = path + "\n" + STATUS_TEXT.get(status, status)
         for item in items:
             item.setData(STATUS_ROLE, status)
-            item.setToolTip(path + "\n" + STATUS_TEXT.get(status, status))
+            item.setToolTip(tooltip)
 
     def refresh_current_status(self):
         self._refresh_scheduled = False
@@ -417,7 +430,7 @@ class EmptyAnnotationController(QtCore.QObject):
         if self._cache_key != key:
             self.set_row_status(widget.filename, "checking")
         if self._status_task is not None:
-            if self._status_task.token != key:
+            if self._status_task != key:
                 self._pending_status = request
             self.refresh_action()
             return
@@ -436,11 +449,10 @@ class EmptyAnnotationController(QtCore.QObject):
             self._deferred_refresh = True
             return
         self._pending_status = None
-        self._status_task = _StatusRead(*request)
-        self._status_task.result.ready.connect(
-            self._status_ready, QtCore.Qt.QueuedConnection
-        )
-        QtCore.QThreadPool.globalInstance().start(self._status_task)
+        task = _StatusRead(*request, result=self._status_result)
+        # The pool owns the runnable. The GUI tracks only its request key.
+        self._status_task = task.token
+        QtCore.QThreadPool.globalInstance().start(task)
 
     @QtCore.pyqtSlot(object, object, object)
     def _status_ready(self, token, value, error):

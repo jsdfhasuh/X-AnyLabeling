@@ -21,6 +21,30 @@ from .interaction_performance import get_diagnostics
 from .auto_labeling_commit import resolve_existing_label
 
 
+def format_save_failure(image_path, error):
+    """Include the underlying write error when the commit protocol wraps it."""
+    name = os.path.basename(image_path) if image_path else "未知图片"
+    prefix = f"保存失败：{name} — "
+    if isinstance(error, str):
+        return prefix + error
+    details = []
+    seen = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        cause = error.__cause__ or (
+            None if error.__suppress_context__ else error.__context__
+        )
+        description = str(error)
+        if cause is None or description != str(cause) or id(cause) in seen:
+            if (isinstance(error, AnnotationCommitBridgeError)
+                    and cause is not None and error.detail == str(cause)):
+                description = error.code
+            kind = type(error).__name__
+            details.append(f"{kind}: {description}" if description else kind)
+        error = cause
+    return prefix + "；".join(reversed(details))
+
+
 @dataclass(frozen=True)
 class SaveSnapshot:
     generation: int
@@ -42,6 +66,7 @@ class SaveSnapshot:
     size_bytes: int = 0
     recovery_checkpoint: object = None
     display_signature_reader: object = None
+    source_image_path: str = ""
 
 
 class _SnapshotBridge(AnnotationCommitBridgeV1):
@@ -186,7 +211,8 @@ class _SaveThread(QtCore.QThread):
             bridge.mark_write_failure(
                 exc, snapshot.image_path, snapshot.label_path
             )
-            logger.exception("Background annotation persistence failed")
+            logger.exception("Background annotation persistence failed for %s",
+                             snapshot.source_image_path or snapshot.image_path)
 
 
 def _snapshot_size(value):
@@ -205,6 +231,7 @@ class AnnotationSaveController(QtCore.QObject):
     # This signal means the queue drained, or stopped on a retained failure.
     finished = QtCore.pyqtSignal(bool)
     task_finished = QtCore.pyqtSignal(str, int, bool)
+    save_failed_detail = QtCore.pyqtSignal(str)
     MAX_TASKS = 32
     MAX_BYTES = 64 * 1024 * 1024
     MAX_DRAFTS = 16
@@ -226,6 +253,25 @@ class AnnotationSaveController(QtCore.QObject):
         self.draft_bytes = 0
         self.last_failed_snapshot = None
         self.last_failed_outcome = None
+        self.failure_message = ""
+        self.last_request_error = ""
+
+    def report_request_failure(self, error):
+        path = self.widget.filename
+        context = getattr(self.widget, "auto_labeling_host_context", None)
+        records = getattr(context, "image_records_by_path", {})
+        record = records.get(_canonical(path)) if path else None
+        message = format_save_failure(getattr(record, "source_image_path", "") or path, error)
+        self.last_request_error = message
+        self.save_failed_detail.emit(message)
+        self.widget.status(message, 0)
+        return message
+
+    def _queue_status(self, message):
+        if self.paused and self.failure_message:
+            self.widget.status(f"{self.failure_message}。点击保存重试。", 0)
+        else:
+            self.widget.status(message)
 
     @property
     def pending(self):
@@ -273,10 +319,10 @@ class AnnotationSaveController(QtCore.QObject):
 
     def can_navigate(self, filename):
         if self.closing:
-            self.widget.status("正在关闭，请等待保存完成")
+            self._queue_status("正在关闭，请等待保存完成")
             return False
         if self.full and self._draft_key(filename) not in self.drafts:
-            self.widget.status("保存队列已满，完成保存后可继续切图")
+            self._queue_status("保存队列已满，完成保存后可继续切图")
             return False
         return True
 
@@ -308,11 +354,16 @@ class AnnotationSaveController(QtCore.QObject):
             return False
         key = self._draft_key(widget.filename)
         if key not in self.drafts and len(self.drafts) >= self.MAX_DRAFTS:
-            widget.status("待保存图片已达上限，请等待保存后再切图")
+            self._queue_status("待保存图片已达上限，请等待保存后再切图")
             return False
         bridge = widget.annotation_commit_bridge
+        try:
+            payload = copy.deepcopy(widget.annotation_save_payload(widget.get_label_file()))
+        except Exception as exc:
+            self.report_request_failure(exc)
+            return False
         draft = dict(
-            payload=copy.deepcopy(widget.annotation_save_payload(widget.get_label_file())),
+            payload=payload,
             image_data=widget.image_data,
             undo=[[s.to_dict() for s in entry] for entry in widget.canvas.shapes_backups],
             selected=[widget.canvas.shapes.index(s) for s in widget.canvas.selected_shapes
@@ -334,13 +385,13 @@ class AnnotationSaveController(QtCore.QObject):
         # Reserve the draft before enqueue, so both allocations count toward
         # one limit; refusal leaves the visible image and graph untouched.
         if self.queued_bytes + self.draft_bytes - old_size + size > self.MAX_BYTES:
-            widget.status("待保存草稿达到内存上限，当前图已保留，请等待保存")
+            self._queue_status("待保存草稿达到内存上限，当前图已保留，请等待保存")
             return False
         self.draft_bytes += size - old_size
         draft["size_bytes"] = size
         self.drafts[key] = draft
         if not self._generation_queued() and not self.current_is_durable:
-            if not self._request(widget.get_label_file(), "MANUAL_SAVE"):
+            if not self.request(widget.get_label_file(), "MANUAL_SAVE", retry=False):
                 self.draft_bytes -= size - old_size
                 self.drafts.pop(key)
                 if old_draft is not None:
@@ -417,13 +468,13 @@ class AnnotationSaveController(QtCore.QObject):
                 return False
             if event.key() not in view_keys:
                 event.accept()
-                self.widget.status("保存队列已满或正在关闭，请等待保存；仍可滚轮查看")
+                self._queue_status("保存队列已满或正在关闭，请等待保存；仍可滚轮查看")
                 return True
         if event.type() in (QtCore.QEvent.MouseButtonPress,
                             QtCore.QEvent.MouseButtonDblClick):
             if (owner is self.widget.canvas
                     and event.button() == QtCore.Qt.LeftButton):
-                self.widget.status("保存队列已满或正在关闭，请等待保存")
+                self._queue_status("保存队列已满或正在关闭，请等待保存")
                 return True
         editors = (self.widget.flag_widget,
                    getattr(self.widget, "scroll_area", None))
@@ -477,21 +528,21 @@ class AnnotationSaveController(QtCore.QObject):
                    and s.generation == generation and s.writer_kind == writer_kind
                    for s in tasks)
 
-    def request(self, filename, writer_kind):
+    def request(self, filename, writer_kind, *, retry=True):
         widget = self.widget
+        self.last_request_error = ""
         widget.dirty = True
         widget.actions.save.setEnabled(True)
         try:
-            if self.paused:
-                if writer_kind != "AUTO_SAVE":
-                    self.paused = False
-                    self._start_next()
+            if self.paused and retry and writer_kind != "AUTO_SAVE":
+                self.paused = False
+                self._start_next()
             if self._duplicate(filename, widget._annotation_edit_generation, writer_kind):
                 return True
             return self._request(filename, writer_kind)
         except Exception as exc:
-            logger.exception("Cannot create annotation save snapshot")
-            widget.status("无法开始保存标注：" + str(exc))
+            detail = self.report_request_failure(exc)
+            logger.exception(detail)
             return False
 
     def _request(self, filename, writer_kind):
@@ -513,15 +564,15 @@ class AnnotationSaveController(QtCore.QObject):
                 or target["session_id"] != context.active_session_id
                 or target["sink"] is not context.annotation_commit_sink
                 or target["item_store"] is not context.annotation_item_store):
-            widget.status("保存上下文已变化，请重新加载当前图片")
+            self.report_request_failure("保存上下文已变化，请重新加载当前图片")
             return False
         record = context.image_records_by_path.get(_canonical(widget.filename))
         if (record is None or record.image_id != target["image_id"]
                 or getattr(context.annotation_session_lease, "released", True)):
-            widget.status("标注会话权限已失效，未开始保存")
+            self.report_request_failure("标注会话权限已失效，未开始保存")
             return False
         if self.full:
-            widget.status("保存队列已满，当前修改仍在内存，请等待后再保存")
+            self._queue_status("保存队列已满，当前修改仍在内存，请等待后再保存")
             return False
         diagnostics = get_diagnostics()
         trace = diagnostics.new_request(
@@ -535,7 +586,7 @@ class AnnotationSaveController(QtCore.QObject):
         size = _snapshot_size(payload)
         if self.queued_bytes + self.draft_bytes + size > self.MAX_BYTES:
             self._backpressure = self.has_work
-            widget.status("保存快照超过内存上限，当前修改已保留，请等待或减少内嵌数据")
+            self._queue_status("保存快照超过内存上限，当前修改已保留，请等待或减少内嵌数据")
             return False
         self._serial += 1
         snapshot = SaveSnapshot(
@@ -546,6 +597,7 @@ class AnnotationSaveController(QtCore.QObject):
             widget.auto_labeling_commit_blocked, trace, self._serial,
             size_bytes=size,
             display_signature_reader=getattr(context, "annotation_display_signature", None),
+            source_image_path=getattr(record, "source_image_path", ""),
         )
         key = self._key(snapshot)
         snapshot = replace(snapshot, predecessor=self._latest.get(key, 0))
@@ -560,7 +612,7 @@ class AnnotationSaveController(QtCore.QObject):
         controller = widget.empty_annotation_controller
         controller.invalidate_status()
         controller.set_row_status(widget.filename, "saving")
-        widget.status("正在后台保存标注，可以继续编辑...")
+        self._queue_status("正在后台保存标注，可以继续编辑...")
         self._start_next()
         return True
 
@@ -608,7 +660,11 @@ class AnnotationSaveController(QtCore.QObject):
             self._durable[self._key(snapshot)] = (
                 snapshot.task_id, outcome, snapshot.generation
             )
+            if self.last_failed_snapshot is not None and not current:
+                name = os.path.basename(snapshot.source_image_path or snapshot.image_path)
+                self.widget.status(f"标注已保存：{name}")
             self.last_failed_snapshot = self.last_failed_outcome = None
+            self.failure_message = ""
             draft_key = self._draft_key(snapshot.image_path)
             draft = self.drafts.get(draft_key)
             if draft is not None and draft["generation"] == snapshot.generation:
@@ -629,6 +685,14 @@ class AnnotationSaveController(QtCore.QObject):
             self.paused = True
             self.last_failed_snapshot = retry
             self.last_failed_outcome = outcome
+            error = thread.error if thread.error is not None else (
+                "保存完成时标注会话已变更，无法确认本次保存结果"
+            )
+            self.failure_message = format_save_failure(
+                snapshot.source_image_path or snapshot.image_path, error
+            )
+            self.save_failed_detail.emit(self.failure_message)
+            self._queue_status(self.failure_message)
         try:
             self._apply_outcome(thread, current, success)
         except Exception:
@@ -688,8 +752,8 @@ class AnnotationSaveController(QtCore.QObject):
             else:
                 widget.dirty = True
                 widget.actions.save.setEnabled(True)
-                widget.status("有新修改待保存" if success else
-                              "标注保存失败，后续保存已暂停，请重试：" + str(thread.error))
+                if success:
+                    widget.status("有新修改待保存")
         if success and not current and outcome.checkpoint is not None:
             image_path, result, observation = outcome.checkpoint
             context = widget.auto_labeling_host_context
@@ -708,6 +772,3 @@ class AnnotationSaveController(QtCore.QObject):
         else:
             controller.set_row_status(snapshot.image_path, "save_failed")
             widget.actions.save.setEnabled(True)
-            if not current:
-                widget.status("保存失败：" + os.path.basename(snapshot.image_path)
-                              + "；队列已暂停，点击保存重试")

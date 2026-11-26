@@ -63,7 +63,7 @@ from .utils.auto_labeling_commit_bridge import (
 )
 from .utils.auto_labeling_i18n import auto_labeling_text_v1, review_text_v1
 from .utils.empty_annotation import EmptyAnnotationController
-from .utils.annotation_save import AnnotationSaveController
+from .utils.annotation_save import AnnotationSaveController, format_save_failure
 from .utils.annotation_load import AnnotationLoadController
 from .utils.interaction_performance import timed
 from .widgets.annotation_progress import AnnotationProgressBanner
@@ -98,6 +98,15 @@ from .widgets import (
 
 LABEL_COLORMAP = utils.label_colormap()
 LABEL_OPACITY = 128
+
+
+def _show_save_error(widget, title, error):
+    controller = getattr(widget, "annotation_save_controller", None)
+    if controller is None:
+        detail = format_save_failure(widget.filename, error)
+    else:
+        detail = controller.report_request_failure(error)
+    widget.error_message(title, html.escape(detail).replace("\n", "<br>"))
 
 
 class LabelingWidget(LabelDialog):
@@ -4293,14 +4302,14 @@ class LabelingWidget(LabelDialog):
                 if len(items) != 1:
                     raise RuntimeError("There are duplicate files.")
                 items[0].setCheckState(Qt.Checked)
-            # disable allows next and previous image to proceed
-            # self.filename = filename
+            controller = getattr(self, "annotation_save_controller", None)
+            if controller is not None:
+                controller.last_request_error = ""
             return True
         except AnnotationCommitBridgeError as exc:
             self.dirty = True
-            self.error_message(
-                auto_labeling_text_v1("integrity_refresh_required"),
-                self.tr("<b>%s</b>") % exc,
+            _show_save_error(
+                self, auto_labeling_text_v1("integrity_refresh_required"), exc
             )
             return False
         except LabelFileError as e:
@@ -4309,9 +4318,7 @@ class LabelingWidget(LabelDialog):
                 self.filename,
                 filename,
             )
-            self.error_message(
-                self.tr("Error saving label data"), self.tr("<b>%s</b>") % e
-            )
+            _show_save_error(self, self.tr("Error saving label data"), e)
             return False
         except Exception as exc:
             logger.exception("Annotation persistence failed")
@@ -4320,9 +4327,7 @@ class LabelingWidget(LabelDialog):
             )
             self.dirty = True
             self.actions.save.setEnabled(True)
-            self.error_message(
-                self.tr("Error saving label data"), self.tr("<b>%s</b>") % exc
-            )
+            _show_save_error(self, self.tr("Error saving label data"), exc)
             return False
 
     def duplicate_selected_shape(self):
@@ -5951,9 +5956,8 @@ class LabelingWidget(LabelDialog):
             try:
                 self.annotation_commit_bridge.integrity_refresh()
             except AnnotationCommitBridgeError as exc:
-                self.error_message(
-                    auto_labeling_text_v1("integrity_refresh_required"),
-                    self.tr("<b>%s</b>") % exc,
+                _show_save_error(
+                    self, auto_labeling_text_v1("integrity_refresh_required"), exc
                 )
                 return False
         try:
@@ -5963,9 +5967,8 @@ class LabelingWidget(LabelDialog):
                 )
             )
         except AnnotationCommitBridgeError as exc:
-            self.error_message(
-                auto_labeling_text_v1("integrity_refresh_required"),
-                self.tr("<b>%s</b>") % exc,
+            _show_save_error(
+                self, auto_labeling_text_v1("integrity_refresh_required"), exc
             )
             return False
         if authoritative_label is not None:
