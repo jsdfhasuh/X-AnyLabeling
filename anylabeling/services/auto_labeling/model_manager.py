@@ -1,5 +1,6 @@
 import os
 import copy
+import hashlib
 import math
 import time
 import uuid
@@ -258,6 +259,9 @@ class ModelManager(QObject):
                     )
             is_custom = model.get("is_custom_model", False)
             model_config["is_custom_model"] = is_custom
+            model_config.pop("verified_onnx", None)
+            if model.get("verified_onnx"):
+                model_config["verified_onnx"] = model["verified_onnx"]
             if model.get("history_model"):
                 # Keep these titles outside the saved inference configuration.
                 for key in (
@@ -532,6 +536,23 @@ class ModelManager(QObject):
             self.auto_segmentation_model_unselected.emit()
 
         model_config = copy.deepcopy(self.model_configs[model_id])
+        verified_onnx = model_config.pop("verified_onnx", None)
+        if verified_onnx:
+            try:
+                path = verified_onnx["path"]
+                digest = hashlib.sha256()
+                with open(path, "rb") as stream:
+                    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                        digest.update(chunk)
+                if digest.hexdigest() != verified_onnx["sha256"]:
+                    raise ValueError("ONNX SHA-256 mismatch")
+                model_config["model_path"] = path
+            except (KeyError, OSError, TypeError, ValueError) as exc:
+                logger.error(f"Could not load verified imported ONNX: {exc}")
+                self.new_model_status.emit(
+                    self.tr("Error in loading the verified imported ONNX model.")
+                )
+                return None
         if model_config["type"] == "yolov5":
             from .yolov5 import YOLOv5
 

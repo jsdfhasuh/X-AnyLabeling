@@ -22,6 +22,30 @@ from anylabeling.views.labeling.logger import logger
 from anylabeling.views.labeling.utils.qt import new_icon, new_icon_path
 
 
+def model_config_path_key(path):
+    if not isinstance(path, str) or not os.path.isabs(path):
+        return ""
+    return os.path.normcase(os.path.realpath(path))
+
+
+def legacy_custom_favorites(preferences):
+    """Keep unresolved favorites until a catalog supplies the same path."""
+    records = {}
+    for entry in preferences.get("legacy_custom_favorites", []):
+        provider, name, data = entry["provider"], entry["name"], entry["data"]
+        key = provider, name, model_config_path_key(data.get("config_path"))
+        records[key] = entry
+    for provider, models in preferences.get("models_data", {}).items():
+        if provider.casefold() != "custom":
+            continue
+        for name, data in models.items():
+            if data.get("favorite") and not data.get("history_model"):
+                path = model_config_path_key(data.get("config_path"))
+                key = provider, name, path
+                records[key] = {"provider": provider, "name": name, "data": data}
+    return records.values()
+
+
 class SearchBar(QLineEdit):
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -425,6 +449,17 @@ class SearchableModelDropdownPopup(QWidget):
         for key, entry in old_custom.items():
             if entry.get("history_model") and entry.get("favorite"):
                 active_custom.setdefault(key, entry)
+        active_paths = {
+            config_key
+            for entry in self.models_data.get("Custom", {}).values()
+            if (config_key := model_config_path_key(entry.get("config_path")))
+        }
+        model_config["legacy_custom_favorites"] = [
+            entry
+            for entry in legacy_custom_favorites(model_config)
+            if model_config_path_key(entry["data"].get("config_path"))
+            not in active_paths
+        ]
         model_config["models_data"] = merged
         try:
             os.makedirs(os.path.dirname(path), exist_ok=True)

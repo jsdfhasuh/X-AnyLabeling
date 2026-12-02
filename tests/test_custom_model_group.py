@@ -1,6 +1,8 @@
 import copy
+import json
 import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -10,6 +12,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PyQt5 import QtCore, QtTest, QtWidgets
 
 from anylabeling.views.labeling.widgets.auto_labeling import auto_labeling
+from anylabeling.views.labeling.widgets import searchable_model_dropdown
 from anylabeling.views.labeling.widgets.searchable_model_dropdown import (
     ProviderSection,
     SearchableModelDropdownPopup,
@@ -68,8 +71,10 @@ class CustomModelGroupTests(unittest.TestCase):
                 )
 
     def test_legacy_lowercase_favorite_survives_merge_and_reload(self):
+        config_path = os.path.abspath("project_model.yaml")
+        self.models[0]["config_file"] = config_path
         data = self.build(
-            {"custom": {"project_model": {"favorite": True}}}
+            {"custom": {"project_model": {"favorite": True, "config_path": config_path}}}
         )
         self.assertTrue(data["Custom"]["project_model"]["favorite"])
         reloaded = self.build(data)
@@ -89,6 +94,7 @@ class CustomModelGroupTests(unittest.TestCase):
 
     def test_imported_model_keeps_saved_config_path_on_reload(self):
         config_path = str(Path(__file__).resolve())
+        self.models[1]["config_file"] = config_path
         data = self.build(
             {
                 "Custom": {
@@ -124,6 +130,109 @@ class CustomModelGroupTests(unittest.TestCase):
             self.host.model_info["_custom_saved_model"]["is_custom_model"]
         )
 
+    def test_other_project_save_cannot_claim_or_drop_a_legacy_favorite(self):
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            prefs = root / "models.json"
+            first = [
+                root / "project-a" / "bound.yaml",
+                root / "project-a" / "unowned.yaml",
+            ]
+            other = [
+                root / "project-b" / "bound.yaml",
+                root / "project-b" / "unowned.yaml",
+            ]
+            for path in [*first, *other]:
+                path.parent.mkdir(exist_ok=True)
+                path.write_bytes(b"fixture")
+            saved = {
+                "Custom": {
+                    "same_bound": {
+                        "favorite": True,
+                        "display_name": "Same",
+                        "config_path": str(first[0]),
+                    },
+                    "same_unowned": {
+                        "favorite": True,
+                        "display_name": "Unowned",
+                    },
+                }
+            }
+            prefs.write_text(json.dumps({"models_data": saved}), encoding="utf-8")
+            host = self.host
+
+            def open_project(paths):
+                host.model_manager.get_model_configs.return_value = [
+                    {
+                        "name": name,
+                        "display_name": name,
+                        "provider": "custom",
+                        "config_file": str(path),
+                        "history_model": True,
+                        "model_display_name": name,
+                        "model_list_label": name,
+                    }
+                    for name, path in zip(
+                        ("same_bound", "same_unowned"), paths
+                    )
+                ]
+                data = auto_labeling.AutoLabelingWidget.init_model_data(host)
+                return SearchableModelDropdownPopup(data)
+
+            def favorite_paths(popup):
+                return [
+                    model["config_path"]
+                    for model in popup.models_data["Custom"].values()
+                    if model.get("favorite")
+                ]
+
+            with (
+                mock.patch.object(
+                    auto_labeling, "get_model_preferences_path",
+                    return_value=str(prefs),
+                ),
+                mock.patch.object(
+                    searchable_model_dropdown, "get_model_preferences_path",
+                    return_value=str(prefs),
+                ),
+            ):
+                popup_b = open_project(other)
+                self.assertEqual(favorite_paths(popup_b), [])
+                popup_b.save_models_data()
+                popup_a = open_project(first)
+                self.assertEqual(favorite_paths(popup_a), [str(first[0])])
+                popup_a.save_models_data()
+                again_b = open_project(other)
+                self.assertEqual(favorite_paths(again_b), [])
+                again_b.save_models_data()
+                again_a = open_project(first)
+                self.assertEqual(favorite_paths(again_a), [str(first[0])])
+                again_a.toggle_favorite(
+                    f"history:{os.path.normcase(first[0])}", False
+                )
+                self.assertEqual(favorite_paths(again_a), [])
+                self.assertFalse(any(
+                    entry["data"].get("config_path")
+                    for entry in searchable_model_dropdown.load_json(str(prefs))[
+                        "legacy_custom_favorites"
+                    ]
+                ))
+                open_project(other).save_models_data()
+                self.assertEqual(favorite_paths(open_project(first)), [])
+                persisted = searchable_model_dropdown.load_json(str(prefs))
+                self.assertEqual(
+                    persisted["legacy_custom_favorites"],
+                    [{
+                        "provider": "Custom",
+                        "name": "same_unowned",
+                        "data": saved["Custom"]["same_unowned"],
+                    }],
+                )
+                for path in [*first, *other]:
+                    self.assertEqual(path.read_bytes(), b"fixture")
+                app.processEvents()
+
     def test_group_merge_preserves_both_loading_routes(self):
         self.build()
         self.host._configure_remote_server_model = lambda name: True
@@ -152,8 +261,10 @@ class CustomModelGroupTests(unittest.TestCase):
         app = (
             QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
         )
+        config_path = os.path.abspath("project_model.yaml")
+        self.models[0]["config_file"] = config_path
         data = self.build(
-            {"custom": {"project_model": {"favorite": True}}}
+            {"custom": {"project_model": {"favorite": True, "config_path": config_path}}}
         )
         popup = SearchableModelDropdownPopup(data)
         try:

@@ -39,7 +39,9 @@ from anylabeling.views.labeling.widgets.remote_server_dialog import (
     RemoteServerDialog,
 )
 from anylabeling.views.labeling.widgets.searchable_model_dropdown import (
+    legacy_custom_favorites,
     load_json,
+    model_config_path_key,
     SearchableModelDropdownPopup,
 )
 from anylabeling.views.labeling.utils.auto_labeling_host import (
@@ -517,20 +519,27 @@ class AutoLabelingWidget(QWidget):
         }
 
         model_list = self.model_manager.get_model_configs()
-        history_paths = {
-            os.path.normcase(model["config_file"])
-            for model in model_list
-            if model.get("history_model")
-        }
-        registration_counts = collections.Counter(
+        registered_names = {
             model["name"].removeprefix("_custom_").casefold()
             for model in model_list
-        )
+            if not model["config_file"].startswith(":/")
+        }
+        registered_paths = {
+            model_config_path_key(model["config_file"]) for model in model_list
+        }
         selected = getattr(self, "_selected_model_key", None)
         try:
-            local_model_data = load_json(get_model_preferences_path())[
-                "models_data"
-            ]
+            preferences = load_json(get_model_preferences_path())
+            local_model_data = preferences.get("models_data", {})
+            legacy_by_path = {
+                config_key: entry["data"]
+                for entry in legacy_custom_favorites(preferences)
+                if (
+                    config_key := model_config_path_key(
+                        entry["data"].get("config_path")
+                    )
+                )
+            }
             for model_name, model_dict in local_model_data.get(
                 "Custom", {}
             ).items():
@@ -542,8 +551,9 @@ class AutoLabelingWidget(QWidget):
                 if not os.path.isfile(config_path):
                     continue
                 if (
-                    os.path.normcase(os.path.abspath(config_path))
-                    in history_paths
+                    model_config_path_key(config_path) in registered_paths
+                    or model_name.removeprefix("_custom_").casefold()
+                    in registered_names
                 ):
                     continue
 
@@ -565,6 +575,7 @@ class AutoLabelingWidget(QWidget):
 
         except Exception:
             local_model_data = {}
+            legacy_by_path = {}
 
         for model_dict in model_list:
             model_name = model_dict["name"]
@@ -576,12 +587,8 @@ class AutoLabelingWidget(QWidget):
                 key = f"history:{os.path.normcase(config_path)}"
                 cached_model = local_model_data.get("Custom", {}).get(key)
                 if cached_model is None:
-                    registration = model_name.removeprefix("_custom_")
-                    cached_model = self._legacy_history_favorite(
-                        local_model_data,
-                        registration,
-                        config_path,
-                        registration_counts[registration.casefold()] == 1,
+                    cached_model = legacy_by_path.get(
+                        model_config_path_key(config_path), {}
                     )
                 title = (
                     model_dict["model_display_name"]
@@ -619,16 +626,31 @@ class AutoLabelingWidget(QWidget):
                 cached_model = local_model_data.get(source_provider, {}).get(
                     model_name, {}
                 )
+            config_path = model_dict["config_file"]
+            is_file_custom = provider_name == "Custom" and not config_path.startswith(
+                ":/"
+            )
+            if is_file_custom:
+                path = model_config_path_key(config_path)
+                cached_path = model_config_path_key(
+                    cached_model.get("config_path")
+                )
+                if not path or cached_path != path:
+                    cached_model = legacy_by_path.get(path, {})
             model_data[provider_name][model_name] = {
                 **cached_model,
                 "selected": selected == model_name,
                 "favorite": cached_model.get("favorite", False),
                 "display_name": model_dict.get("display_name") or model_name,
             }
+            if is_file_custom:
+                model_data[provider_name][model_name]["config_path"] = config_path
 
             self.model_info[model_name] = {
                 "display_name": model_dict.get("display_name") or model_name,
-                "is_custom_model": is_custom_model,
+                "is_custom_model": (
+                    is_custom_model and not model_dict.get("verified_onnx")
+                ),
                 "config_path": (
                     None
                     if model_name == "load_custom_model"
@@ -640,25 +662,6 @@ class AutoLabelingWidget(QWidget):
         sorted_model_data = self._sort_model_data(model_data)
 
         return sorted_model_data
-
-    @staticmethod
-    def _legacy_history_favorite(local_model_data, name, config_path, unique_name):
-        for provider, models in local_model_data.items():
-            if provider.casefold() != "custom":
-                continue
-            for legacy_key in (name, f"_custom_{name}"):
-                entry = models.get(legacy_key)
-                if entry is None:
-                    continue
-                old_path = entry.get("config_path")
-                if old_path:
-                    if os.path.normcase(
-                        os.path.abspath(old_path)
-                    ) == os.path.normcase(config_path):
-                        return entry
-                elif unique_name:
-                    return entry
-        return {}
 
     def _sort_model_data(self, model_data: dict) -> collections.OrderedDict:
         """Sorts the model data dictionary"""
