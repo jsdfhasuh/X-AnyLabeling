@@ -4,7 +4,7 @@ import collections
 
 import importlib.resources as pkg_resources
 import anylabeling.configs as anylabeling_configs
-from anylabeling.config import get_config
+from anylabeling.config import get_config, get_model_preferences_path
 
 from PyQt5 import uic
 from PyQt5.QtCore import Qt, pyqtSignal, pyqtSlot, QPoint
@@ -40,8 +40,6 @@ from anylabeling.views.labeling.widgets.remote_server_dialog import (
 )
 from anylabeling.views.labeling.widgets.searchable_model_dropdown import (
     load_json,
-    save_json,
-    _MODELS_CONFIG_PATH,
     SearchableModelDropdownPopup,
 )
 from anylabeling.views.labeling.utils.auto_labeling_host import (
@@ -96,6 +94,7 @@ class AutoLabelingWidget(QWidget):
         self.auto_labeling_host_context = None
         self.prediction_runner = None
         self._fast_run_session = None
+        self._selected_model_key = None
         current_dir = os.path.dirname(__file__)
         with span("labeling.open.auto_labeling_ui"):
             uic.loadUi(os.path.join(current_dir, "auto_labeling.ui"), self)
@@ -216,6 +215,9 @@ class AutoLabelingWidget(QWidget):
         self.model_dropdown = SearchableModelDropdownPopup(model_data)
         self.model_dropdown.hide()
         self.model_dropdown.modelSelected.connect(self.on_model_selected)
+        self.model_manager.model_configs_changed.connect(
+            self.refresh_model_dropdown
+        )
         self.model_selection_button.setStyleSheet(get_normal_button_style())
         self.model_selection_button.clicked.connect(self.show_model_dropdown)
 
@@ -514,21 +516,42 @@ class AutoLabelingWidget(QWidget):
             }
         }
 
+        model_list = self.model_manager.get_model_configs()
+        history_paths = {
+            os.path.normcase(model["config_file"])
+            for model in model_list
+            if model.get("history_model")
+        }
+        registration_counts = collections.Counter(
+            model["name"].removeprefix("_custom_").casefold()
+            for model in model_list
+        )
+        selected = getattr(self, "_selected_model_key", None)
         try:
-            local_model_data = load_json(_MODELS_CONFIG_PATH)["models_data"]
+            local_model_data = load_json(get_model_preferences_path())[
+                "models_data"
+            ]
             for model_name, model_dict in local_model_data.get(
                 "Custom", {}
             ).items():
-                if model_name == "load_custom_model":
+                if model_name == "load_custom_model" or model_dict.get(
+                    "history_model"
+                ):
                     continue
-                elif not os.path.isfile(model_dict.get("config_path", "")):
+                config_path = model_dict.get("config_path", "")
+                if not os.path.isfile(config_path):
+                    continue
+                if (
+                    os.path.normcase(os.path.abspath(config_path))
+                    in history_paths
+                ):
                     continue
 
                 if not model_name.startswith("_custom_"):
                     model_name = f"_custom_{model_name}"
 
                 model_data["Custom"][model_name] = {
-                    "selected": False,
+                    "selected": selected == model_name,
                     "favorite": model_dict["favorite"],
                     "display_name": model_dict["display_name"],
                     "config_path": model_dict["config_path"],
@@ -543,10 +566,43 @@ class AutoLabelingWidget(QWidget):
         except Exception:
             local_model_data = {}
 
-        model_list = self.model_manager.get_model_configs()
         for model_dict in model_list:
             model_name = model_dict["name"]
             source_provider = model_dict.get("provider", "Others")
+            if model_dict.get("history_model"):
+                config_path = model_dict["config_file"]
+                if not os.path.isfile(config_path):
+                    continue
+                key = f"history:{os.path.normcase(config_path)}"
+                cached_model = local_model_data.get("Custom", {}).get(key)
+                if cached_model is None:
+                    registration = model_name.removeprefix("_custom_")
+                    cached_model = self._legacy_history_favorite(
+                        local_model_data,
+                        registration,
+                        config_path,
+                        registration_counts[registration.casefold()] == 1,
+                    )
+                title = (
+                    model_dict["model_display_name"]
+                    or model_dict.get("display_name")
+                    or model_name
+                )
+                model_data["Custom"][key] = {
+                    "selected": selected == key,
+                    "favorite": cached_model.get("favorite", False),
+                    "display_name": model_dict["model_list_label"] or title,
+                    "registration_name": model_name,
+                    "config_path": config_path,
+                    "history_model": True,
+                }
+                self.model_info[key] = {
+                    "display_name": title,
+                    "config_path": config_path,
+                    "history_model": True,
+                }
+                continue
+
             is_custom_model = model_dict.get("is_custom_model", False)
             if is_custom_model or source_provider.casefold() == "custom":
                 provider_name = "Custom"
@@ -565,13 +621,13 @@ class AutoLabelingWidget(QWidget):
                 )
             model_data[provider_name][model_name] = {
                 **cached_model,
-                "selected": False,
+                "selected": selected == model_name,
                 "favorite": cached_model.get("favorite", False),
-                "display_name": model_dict["display_name"],
+                "display_name": model_dict.get("display_name") or model_name,
             }
 
             self.model_info[model_name] = {
-                "display_name": model_dict["display_name"],
+                "display_name": model_dict.get("display_name") or model_name,
                 "is_custom_model": is_custom_model,
                 "config_path": (
                     None
@@ -584,6 +640,25 @@ class AutoLabelingWidget(QWidget):
         sorted_model_data = self._sort_model_data(model_data)
 
         return sorted_model_data
+
+    @staticmethod
+    def _legacy_history_favorite(local_model_data, name, config_path, unique_name):
+        for provider, models in local_model_data.items():
+            if provider.casefold() != "custom":
+                continue
+            for legacy_key in (name, f"_custom_{name}"):
+                entry = models.get(legacy_key)
+                if entry is None:
+                    continue
+                old_path = entry.get("config_path")
+                if old_path:
+                    if os.path.normcase(
+                        os.path.abspath(old_path)
+                    ) == os.path.normcase(config_path):
+                        return entry
+                elif unique_name:
+                    return entry
+        return {}
 
     def _sort_model_data(self, model_data: dict) -> collections.OrderedDict:
         """Sorts the model data dictionary"""
@@ -614,15 +689,26 @@ class AutoLabelingWidget(QWidget):
 
     def show_model_dropdown(self):
         """Show the model dropdown"""
+        self.refresh_model_dropdown()
         button_pos = self.model_selection_button.mapToGlobal(QPoint(0, 0))
         self.model_dropdown.move(int(button_pos.x()), int(button_pos.y()))
         self.model_dropdown.adjustSize()
         self.model_dropdown.show()
 
+    def refresh_model_dropdown(self, _configs=None):
+        self.model_dropdown.update_models_data(self.init_model_data())
+        selected = getattr(self, "_selected_model_key", None)
+        if selected and selected not in self.model_info:
+            self._selected_model_key = None
+            self.model_selection_button.setText("No Model")
+            if self.model_manager.load_model(None):
+                self.hide_labeling_widgets()
+                self.refresh_continuous_run_availability()
+
     def _configure_remote_server_model(self, model_name):
         if "remote_server" not in model_name.lower():
             return True
-        config_path = self.model_info[model_name].get("config_path")
+        config_path = self.model_info.get(model_name, {}).get("config_path")
         if not config_path or not config_path.startswith(":/"):
             return True
         try:
@@ -672,6 +758,7 @@ class AutoLabelingWidget(QWidget):
             return
 
         if model_name == "load_custom_model":
+            self._selected_model_key = None
             # Unload current model first
             self.model_manager.unload_model()
 
@@ -688,34 +775,23 @@ class AutoLabelingWidget(QWidget):
                     self.model_selection_button.setText("No Model")
                     return
 
-                # update model_info
                 with open(config_file, "r", encoding="utf-8") as f:
                     config_info = yaml.safe_load(f)
 
                 if not config_info["name"].startswith("_custom_"):
                     config_info["name"] = f"_custom_{config_info['name']}"
 
-                self.model_info[config_info["name"]] = {
-                    "display_name": config_info["display_name"],
-                    "config_path": config_file,
-                    "is_custom_model": True,
-                }
-
-                # update model_data
+                self._selected_model_key = config_info["name"]
                 models_data = self.init_model_data()
-                models_data["Custom"]["load_custom_model"]["selected"] = False
-                models_data["Custom"][config_info["name"]] = {
-                    "selected": True,
-                    "favorite": False,
-                    "display_name": config_info["display_name"],
-                    "config_path": config_file,
-                }
-                save_json({"models_data": models_data}, _MODELS_CONFIG_PATH)
+                models_data["Custom"][config_info["name"]][
+                    "config_path"
+                ] = config_file
                 self.model_dropdown.update_models_data(models_data)
+                self.model_dropdown.save_models_data()
 
                 self.clear_auto_labeling_action_requested.emit()
                 self.model_selection_button.setText(
-                    config_info["display_name"]
+                    config_info["display_name"].replace("&", "&&")
                 )
                 self.model_selection_button.setEnabled(False)
 
@@ -735,10 +811,8 @@ class AutoLabelingWidget(QWidget):
                     and model_name in models_data[provider]
                 ):
                     del models_data[provider][model_name]
-                    save_json(
-                        {"models_data": models_data}, _MODELS_CONFIG_PATH
-                    )
                     self.model_dropdown.update_models_data(models_data)
+                    self.model_dropdown.save_models_data()
             except Exception as e:
                 logger.warning(f"Failed to update config: {e}")
 
@@ -747,23 +821,21 @@ class AutoLabelingWidget(QWidget):
 
             return
 
+        self._selected_model_key = model_name
+        info = self.model_info[model_name]
         self.clear_auto_labeling_action_requested.emit()
         self.model_selection_button.setText(
-            self.model_info[model_name]["display_name"]
+            info["display_name"].replace("&", "&&")
         )
 
         self.model_selection_button.setEnabled(False)
         self.hide_labeling_widgets()
 
         # Display grouping must not change the model's loading route.
-        if self.model_info[model_name].get("is_custom_model", False):
-            self.model_manager.load_custom_model(
-                self.model_info[model_name]["config_path"]
-            )
+        if info.get("is_custom_model", False):
+            self.model_manager.load_custom_model(info["config_path"])
         else:
-            self.new_model_selected.emit(
-                self.model_info[model_name]["config_path"]
-            )
+            self.new_model_selected.emit(info["config_path"])
 
     def populate_upn_combobox(self):
         """Populate UPN combobox with available modes"""

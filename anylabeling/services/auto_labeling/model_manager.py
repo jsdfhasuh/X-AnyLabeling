@@ -258,6 +258,17 @@ class ModelManager(QObject):
                     )
             is_custom = model.get("is_custom_model", False)
             model_config["is_custom_model"] = is_custom
+            if model.get("history_model"):
+                # Keep these titles outside the saved inference configuration.
+                for key in (
+                    "history_model",
+                    "model_display_name",
+                    "model_list_label",
+                ):
+                    model_config[key] = model.get(key)
+                model_config.setdefault("name", model["model_name"])
+                model_config.setdefault("display_name", model_config["name"])
+                model_config.setdefault("provider", "custom")
             if is_custom and not model_config["name"].startswith("_custom_"):
                 model_config["name"] = f"_custom_{model_config['name']}"
 
@@ -489,7 +500,9 @@ class ModelManager(QObject):
         template = "Loading model: {model_name}. Please wait..."
         translated_template = self.tr(template)
         message = translated_template.format(
-            model_name=self.model_configs[model_id]["display_name"]
+            model_name=self.model_configs[model_id].get("model_display_name")
+            or self.model_configs[model_id].get("display_name")
+            or self.model_configs[model_id]["name"]
         )
         self.new_model_status.emit(message)
 

@@ -1,4 +1,6 @@
 from difflib import SequenceMatcher
+import json
+import os
 
 from PyQt5.QtWidgets import (
     QLabel,
@@ -10,18 +12,14 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from PyQt5.QtCore import Qt, QSize, pyqtSignal
+from PyQt5.QtCore import QIODevice, QSaveFile, Qt, QSize, pyqtSignal
 from PyQt5.QtGui import QIcon
 
-from anylabeling.config import get_work_directory
+from anylabeling.config import get_model_preferences_path
 from anylabeling.views.labeling.chatbot.config import *
-from anylabeling.views.labeling.chatbot.utils import load_json, save_json
+from anylabeling.views.labeling.chatbot.utils import load_json
+from anylabeling.views.labeling.logger import logger
 from anylabeling.views.labeling.utils.qt import new_icon, new_icon_path
-
-
-_MODELS_CONFIG_PATH = os.path.join(
-    get_work_directory(), "xanylabeling_data/models.json"
-)
 
 
 class SearchBar(QLineEdit):
@@ -130,6 +128,7 @@ class ModelItem(QFrame):
         layout.setContentsMargins(8, 0, 8, 0)
 
         self.name_label = QLabel(self.display_name)
+        self.name_label.setTextFormat(Qt.PlainText)
         self.name_label.setStyleSheet(f"font-size: {FONT_SIZE_SMALL};")
         layout.addWidget(self.name_label)
         layout.addStretch()
@@ -303,17 +302,15 @@ class SearchableModelDropdownPopup(QWidget):
 
     def setup_model_list(self):
         # Clear existing widgets
-        for i in reversed(range(self.container_layout.count())):
-            item = self.container_layout.itemAt(i)
-            if not item:
-                continue
+        while self.container_layout.count():
+            item = self.container_layout.takeAt(0)
             widget = item.widget()
             if widget:
+                widget.hide()
                 widget.deleteLater()
-            elif item.spacerItem():
-                self.container_layout.removeItem(item)
 
         self.model_items = {}
+        self._model_rows = []
 
         # Add favorites section
         favorites = []
@@ -333,7 +330,7 @@ class SearchableModelDropdownPopup(QWidget):
                 model_item.clicked.connect(self.select_model)
                 model_item.favoriteToggled.connect(self.toggle_favorite)
                 fav_section.add_model_item(model_item)
-                self.model_items[model_name] = model_item
+                self._model_rows.append(model_item)
 
             separator = QFrame()
             separator.setFrameShape(QFrame.HLine)
@@ -358,6 +355,7 @@ class SearchableModelDropdownPopup(QWidget):
                 model_item.favoriteToggled.connect(self.toggle_favorite)
                 provider_section.add_model_item(model_item)
                 self.model_items[model_name] = model_item
+                self._model_rows.append(model_item)
 
             separator = QFrame()
             separator.setFrameShape(QFrame.HLine)
@@ -374,22 +372,19 @@ class SearchableModelDropdownPopup(QWidget):
         self.container_layout.update()
         self.container_layout.parentWidget().adjustSize()
         self.adjustSize()
+        self.filter_models(self.search_bar.text())
 
     def select_model(self, model_name):
         # Unselect all models
-        for provider, models in self.models_data.items():
+        for models in self.models_data.values():
             for name, data in models.items():
-                data["selected"] = False
-                if name in self.model_items:
-                    self.model_items[name].update_selection(False)
-                    self.models_data[provider][name]["selected"] = False
+                data["selected"] = name == model_name
+        for item in self._model_rows:
+            item.update_selection(item.model_name == model_name)
 
         # Select the clicked model
         for provider, models in self.models_data.items():
             if model_name in models:
-                models[model_name]["selected"] = True
-                self.model_items[model_name].update_selection(True)
-                self.models_data[provider][model_name]["selected"] = True
                 self.save_models_data()
                 self.modelSelected.emit(provider, model_name)
                 break
@@ -416,12 +411,33 @@ class SearchableModelDropdownPopup(QWidget):
 
     def save_models_data(self):
         """Save models data to the config file"""
-        if not os.path.exists(_MODELS_CONFIG_PATH):
-            model_config = {"models_data": {}}
-        else:
-            model_config = load_json(_MODELS_CONFIG_PATH)
-        model_config["models_data"] = self.models_data
-        save_json(model_config, _MODELS_CONFIG_PATH)
+        path = get_model_preferences_path()
+        try:
+            model_config = load_json(path)
+        except (OSError, ValueError):
+            model_config = {}
+        merged = {
+            provider: dict(models)
+            for provider, models in self.models_data.items()
+        }
+        old_custom = model_config.get("models_data", {}).get("Custom", {})
+        active_custom = merged.setdefault("Custom", {})
+        for key, entry in old_custom.items():
+            if entry.get("history_model") and entry.get("favorite"):
+                active_custom.setdefault(key, entry)
+        model_config["models_data"] = merged
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            payload = json.dumps(model_config, indent=4).encode("utf-8")
+            file = QSaveFile(path)
+            if (
+                not file.open(QIODevice.WriteOnly)
+                or file.write(payload) != len(payload)
+                or not file.commit()
+            ):
+                raise OSError(file.errorString())
+        except OSError as exc:
+            logger.warning(f"Could not save model preferences: {exc}")
 
     def filter_models(self, search_text, match_threshold=0.7):
         empty_text = "No models found."
@@ -429,6 +445,8 @@ class SearchableModelDropdownPopup(QWidget):
         for i in reversed(range(self.container_layout.count())):
             widget = self.container_layout.itemAt(i).widget()
             if isinstance(widget, QLabel) and widget.text() == empty_text:
+                self.container_layout.removeWidget(widget)
+                widget.hide()
                 widget.deleteLater()
 
         for i in range(self.container_layout.count()):
@@ -436,28 +454,32 @@ class SearchableModelDropdownPopup(QWidget):
             if widget and not isinstance(widget, QLabel):
                 widget.setVisible(True)
 
-        for name, item in self.model_items.items():
-            item.setVisible(True)
-
+        search_text = search_text.casefold()
+        names = {
+            item: item.model_data.get(
+                "registration_name", item.model_name
+            ).casefold()
+            for item in self._model_rows
+        }
+        matches = {
+            item
+            for item, name in names.items()
+            if search_text in name or search_text in item.display_name.casefold()
+        }
+        if not matches and search_text:
+            matches = {
+                item
+                for item, name in names.items()
+                if SequenceMatcher(None, search_text, name).ratio()
+                >= match_threshold
+            }
+        for item in self._model_rows:
+            item.setVisible(item in matches)
         if not search_text:
             return
 
-        search_text = search_text.lower()
-        found_any = False
-
-        # Check if any models match the search
-        for name, item in self.model_items.items():
-            similarity = SequenceMatcher(
-                None, search_text, name.lower()
-            ).ratio()
-            if search_text in name.lower() or similarity >= match_threshold:
-                item.setVisible(True)
-                found_any = True
-            else:
-                item.setVisible(False)
-
         # Handle UI update based on search results
-        if not found_any:
+        if not matches:
             for i in range(self.container_layout.count()):
                 widget = self.container_layout.itemAt(i).widget()
                 if widget:
@@ -483,7 +505,7 @@ class SearchableModelDropdownPopup(QWidget):
                         model_widget = widget.models_container.itemAt(
                             j
                         ).widget()
-                        if model_widget and model_widget.isVisible():
+                        if model_widget and not model_widget.isHidden():
                             has_visible_models = True
                             break
                     widget.setVisible(has_visible_models)
@@ -504,6 +526,6 @@ class SearchableModelDropdownPopup(QWidget):
                     should_be_visible = False
                     if prev_widget is not None and next_widget is not None:
                         should_be_visible = (
-                            prev_widget.isVisible() and next_widget.isVisible()
+                            not prev_widget.isHidden() and not next_widget.isHidden()
                         )
                     widget.setVisible(should_be_visible)

@@ -9,6 +9,7 @@ from anylabeling.views.labeling.logger import logger
 
 
 current_config_file = None
+model_preferences_file = None
 _work_directory = None
 
 
@@ -33,6 +34,12 @@ def get_work_directory() -> str:
     if _work_directory is None:
         return osp.expanduser("~")
     return _work_directory
+
+
+def get_model_preferences_path() -> str:
+    return model_preferences_file or osp.join(
+        get_work_directory(), "xanylabeling_data", "models.json"
+    )
 
 
 def update_dict(target_dict, new_dict, validate_item=None):
