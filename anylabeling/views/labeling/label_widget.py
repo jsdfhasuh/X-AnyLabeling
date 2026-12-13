@@ -2079,6 +2079,7 @@ class LabelingWidget(LabelDialog):
         # self.auto_labeling_widget.model_manager.request_next_files_requested.connect(
         #     lambda: self.inform_next_files(self.filename)
         # )
+        central_layout.addWidget(self.annotation_save_controller.pause_bar)
         central_layout.addWidget(self.label_instruction)
         central_layout.addSpacing(5)
         central_layout.addWidget(self.auto_labeling_widget)
@@ -2738,6 +2739,9 @@ class LabelingWidget(LabelDialog):
         QtCore.QTimer.singleShot(0, function)
 
     def status(self, message, delay=5000):
+        saver = getattr(self, "annotation_save_controller", None)
+        if saver is not None and saver.closing and saver.pending:
+            message, delay = "正在保存标注，完成后继续关闭…", 0
         self.statusBar().showMessage(message, delay)
 
     def reset_state(self, *, _for_load=False):

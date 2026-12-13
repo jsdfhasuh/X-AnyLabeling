@@ -17,8 +17,22 @@ from .auto_labeling_commit_bridge import (
     AnnotationCommitBridgeV1,
     _canonical,
 )
+from .annotation_pause import SavePauseBar
 from .interaction_performance import get_diagnostics
 from .auto_labeling_commit import resolve_existing_label
+
+
+def _content_conflict(error):
+    while error is not None:
+        if getattr(error, "code", None) in {
+            "conflict_pre_document_digest", "manual_commit_pre_digest_conflict",
+            "manual_commit_pending_disk_mismatch",
+            "post_write_document_digest_mismatch",
+            "post_write_semantic_digest_mismatch",
+        }:
+            return True
+        error = getattr(error, "__cause__", None)
+    return False
 
 
 def format_save_failure(image_path, error):
@@ -35,6 +49,11 @@ def format_save_failure(image_path, error):
             None if error.__suppress_context__ else error.__context__
         )
         description = str(error)
+        if getattr(error, "winerror", None) is not None:
+            if "WinError" not in description:
+                description = f"[WinError {error.winerror}] {description}"
+            for note in getattr(error, "__notes__", ()):
+                description += f"（{note}）"
         if cause is None or description != str(cause) or id(cause) in seen:
             if (isinstance(error, AnnotationCommitBridgeError)
                     and cause is not None and error.detail == str(cause)):
@@ -104,8 +123,9 @@ class _SnapshotBridge(AnnotationCommitBridgeV1):
                 self.loaded_save_target["image_id"]
             )
             if (current.document_digest != expected.document_digest
-                    or current.semantic_digest != expected.semantic_digest
-                    or item["revision"] != result[1]["revision"]
+                    or current.semantic_digest != expected.semantic_digest):
+                raise AnnotationCommitBridgeError("manual_commit_pending_disk_mismatch")
+            if (item["revision"] != result[1]["revision"]
                     or item.get("commit_receipt") != result[1].get("commit_receipt")):
                 raise AnnotationCommitBridgeError("manual_commit_recovery_failed")
             self._display_checkpoint(image_path, result, current)
@@ -187,6 +207,7 @@ class _SaveThread(QtCore.QThread):
                 label_file = LabelFile()
                 label_file.save(
                     **snapshot.payload,
+                    retry_busy=True,
                     pre_document_digest=bridge.pre_document_digest(
                         snapshot.label_path
                     ),
@@ -255,6 +276,8 @@ class AnnotationSaveController(QtCore.QObject):
         self.last_failed_outcome = None
         self.failure_message = ""
         self.last_request_error = ""
+        self.conflict = False
+        self.pause_bar = SavePauseBar(self)
 
     def report_request_failure(self, error):
         path = self.widget.filename
@@ -269,7 +292,10 @@ class AnnotationSaveController(QtCore.QObject):
 
     def _queue_status(self, message):
         if self.paused and self.failure_message:
-            self.widget.status(f"{self.failure_message}。点击保存重试。", 0)
+            detail = self.failure_message
+            if message != detail:
+                detail = f"{message}。{detail}"
+            self.widget.status(detail, 0)
         else:
             self.widget.status(message)
 
@@ -374,9 +400,7 @@ class AnnotationSaveController(QtCore.QObject):
             target=dict(bridge.loaded_save_target),
             loaded_path=widget._loaded_label_path,
             loaded_digest=widget._loaded_label_document_digest,
-            blocked=widget.auto_labeling_commit_blocked,
-            pending_commit=copy.deepcopy(bridge.pending_commit),
-            error=copy.deepcopy(widget.auto_labeling_commit_error),
+            **self._recovery_state(),
         )
         size = _snapshot_size(draft["payload"]) + _snapshot_size(draft["undo"])
         size += _snapshot_size(draft["image_data"]) + _snapshot_size(draft["selected"])
@@ -528,17 +552,128 @@ class AnnotationSaveController(QtCore.QObject):
                    and s.generation == generation and s.writer_kind == writer_kind
                    for s in tasks)
 
+    def _recovery_state(self):
+        widget = self.widget
+        pending = widget.annotation_commit_bridge.pending_commit
+        failed = self.last_failed_snapshot
+        # The head owns its recovery receipt until the retry completes.
+        # Never copy it into a new version or its navigation draft.
+        if (failed is not None and self._current(failed)
+                and failed.pending_commit == pending
+                and failed.blocked == widget.auto_labeling_commit_blocked):
+            return dict(pending_commit=None, blocked=False, error=None)
+        return dict(
+            pending_commit=pending,
+            blocked=widget.auto_labeling_commit_blocked,
+            error=copy.deepcopy(widget.auto_labeling_commit_error),
+        )
+
+    def _check_conflict(self, head):
+        widget = self.widget
+        context = widget.auto_labeling_host_context
+        if (
+            not self.paused or not self.conflict or not self.queue
+            or self.queue[0] is not head or self.thread is not None
+            or widget.annotation_load_controller.pending
+            or self._identity() != self._key(head)[:3]
+            or head.target["item_store"] is not context.annotation_item_store
+            or getattr(context.annotation_session_lease, "released", True)
+        ):
+            raise ValueError("当前会话或待保存任务已变化，请重新核对")
+        record = context.image_records_by_path.get(_canonical(head.image_path))
+        if (
+            record is None or record.image_id != head.target["image_id"]
+            or _canonical(record.canonical_session_label_path) != head.label_path
+        ):
+            raise ValueError("失败图片与会话不匹配")
+        return context
+
+    def resolve_conflict(self):
+        head = self.last_failed_snapshot
+        try:
+            self._check_conflict(head)
+            prepared = self.pause_bar.preview(head)
+            if prepared is None:
+                return False
+            context = self._check_conflict(head)
+            pending = (head.pending_commit or {}).get("event")
+            item = context.annotation_item_store.adopt_session_label(
+                head.target, pending, prepared.current
+            )
+        except Exception as exc:
+            self.widget.status(f"未采用，已保留草稿：{exc}")
+            return False
+
+        # Only now is the reviewed revision durable. Leave other drafts and
+        # their predecessor chains untouched, including unqueued canvas edits.
+        key = self._key(head)
+        self.queue = deque(task for task in self.queue if self._key(task) != key)
+        self.queued_bytes = sum(task.size_bytes for task in self.queue)
+        draft = self.drafts.pop(self._draft_key(head.image_path), None)
+        if draft is not None:
+            self.draft_bytes -= draft["size_bytes"]
+        self._durable.pop(key, None)
+        self._latest.pop(key, None)
+        context._load_baselines.pop(item["image_id"], None)
+        context._initial_display_snapshots.pop(item["image_id"], None)
+        self.last_failed_outcome = self.last_failed_snapshot = None
+        self.failure_message = ""
+        self.paused = self.conflict = self._backpressure = False
+        self.pause_bar.refresh()
+        widget = self.widget
+        current = prepared.current
+        prepared.target.update(
+            item_revision=item["revision"],
+            document_digest=current.document_digest,
+            semantic_digest=current.semantic_digest,
+        )
+        display = context.annotation_display_snapshot_from_checkpoint(
+            item, current.presence, current.document_digest, current.semantic_digest
+        )
+        if self._current(head):
+            prepared.display = display
+            keep = widget._config["keep_prev"]
+            try:
+                widget._config["keep_prev"] = False
+                widget.load_file(head.image_path, _prepared=prepared)
+            finally:
+                widget._config["keep_prev"] = keep
+        else:
+            widget.empty_annotation_controller.accept_checkpoint(
+                context, head.image_path, display
+            )
+        widget.status("已采用核对过的会话标注，关闭时同步到工程")
+        self._start_next()
+        return True
+
+    def resume(self):
+        if not self.paused:
+            return False
+        widget = self.widget
+        save_current = (
+            widget.dirty and not self.current_is_durable
+            and not self._generation_queued()
+        )
+        self.paused = False
+        self.pause_bar.refresh()
+        self._start_next()
+        if save_current:
+            return self.request(
+                widget.get_label_file(), "MANUAL_SAVE", retry=False
+            )
+        return True
+
     def request(self, filename, writer_kind, *, retry=True):
         widget = self.widget
         self.last_request_error = ""
-        widget.dirty = True
-        widget.actions.save.setEnabled(True)
         try:
-            if self.paused and retry and writer_kind != "AUTO_SAVE":
-                self.paused = False
-                self._start_next()
-            if self._duplicate(filename, widget._annotation_edit_generation, writer_kind):
+            if self.paused and retry and writer_kind == "MANUAL_SAVE":
+                return self.resume()
+            if (writer_kind == "MANUAL_SAVE" and self._generation_queued()
+                    or self._duplicate(filename, widget._annotation_edit_generation, writer_kind)):
                 return True
+            widget.dirty = True
+            widget.actions.save.setEnabled(True)
             return self._request(filename, writer_kind)
         except Exception as exc:
             detail = self.report_request_failure(exc)
@@ -589,12 +724,13 @@ class AnnotationSaveController(QtCore.QObject):
             self._queue_status("保存快照超过内存上限，当前修改已保留，请等待或减少内嵌数据")
             return False
         self._serial += 1
+        recovery = self._recovery_state()
         snapshot = SaveSnapshot(
             widget._annotation_edit_generation, id(context), context.project_id,
             context.active_session_id, widget.filename, _canonical(filename),
             writer_kind, payload, dict(target), widget._loaded_label_path,
-            widget._loaded_label_document_digest, bridge.pending_commit,
-            widget.auto_labeling_commit_blocked, trace, self._serial,
+            widget._loaded_label_document_digest, recovery["pending_commit"],
+            recovery["blocked"], trace, self._serial,
             size_bytes=size,
             display_signature_reader=getattr(context, "annotation_display_signature", None),
             source_image_path=getattr(record, "source_image_path", ""),
@@ -612,6 +748,7 @@ class AnnotationSaveController(QtCore.QObject):
         controller = widget.empty_annotation_controller
         controller.invalidate_status()
         controller.set_row_status(widget.filename, "saving")
+        self.pause_bar.refresh()
         self._queue_status("正在后台保存标注，可以继续编辑...")
         self._start_next()
         return True
@@ -688,9 +825,11 @@ class AnnotationSaveController(QtCore.QObject):
             error = thread.error if thread.error is not None else (
                 "保存完成时标注会话已变更，无法确认本次保存结果"
             )
+            self.conflict = _content_conflict(error)
             self.failure_message = format_save_failure(
                 snapshot.source_image_path or snapshot.image_path, error
             )
+            self.pause_bar.refresh()
             self.save_failed_detail.emit(self.failure_message)
             self._queue_status(self.failure_message)
         try:
@@ -771,4 +910,4 @@ class AnnotationSaveController(QtCore.QObject):
                 controller.set_row_status(snapshot.image_path, "saving")
         else:
             controller.set_row_status(snapshot.image_path, "save_failed")
-            widget.actions.save.setEnabled(True)
+            widget.actions.save.setEnabled(widget.dirty)

@@ -11,6 +11,7 @@ import posixpath
 import stat
 import tempfile
 import threading
+import time
 from dataclasses import dataclass
 
 import PIL.Image
@@ -730,6 +731,7 @@ def atomic_write_label_document(
     reserved_paths=(),
     before_write=None,
     after_replace_hook=None,
+    retry_busy=False,
 ):
     """Atomically replace and reread a label under a document-digest CAS."""
 
@@ -785,13 +787,26 @@ def atomic_write_label_document(
                 with span("annotation.label.flush"):
                     stream.flush()
                     os.fsync(stream.fileno())
-            latest = resolve_existing_label(path)
-            if latest.presence == ANNOTATION_PRESENCE_INVALID:
-                raise LabelConflictError("invalid_existing_label")
-            if latest.document_digest != pre_document_digest:
-                raise LabelConflictError("conflict_pre_document_digest")
-            os.replace(temporary_path, path)
-            temporary_path = None
+            waits = (0.05, 0.1, 0.2, 0.4, 0.8) if retry_busy else ()
+            for attempt in range(len(waits) + 1):
+                latest = resolve_existing_label(path)
+                if latest.presence == ANNOTATION_PRESENCE_INVALID:
+                    raise LabelConflictError("invalid_existing_label")
+                if latest.document_digest != pre_document_digest:
+                    raise LabelConflictError("conflict_pre_document_digest")
+                try:
+                    os.replace(temporary_path, path)
+                except OSError as exc:
+                    if getattr(exc, "winerror", None) not in (5, 32):
+                        raise
+                    if attempt == len(waits):
+                        if attempt:
+                            exc.add_note(f"已重试 {attempt} 次")
+                        raise
+                    time.sleep(waits[attempt])
+                else:
+                    temporary_path = None
+                    break
         except (ContractValidationError, LabelConflictError):
             raise
         except Exception as exc:

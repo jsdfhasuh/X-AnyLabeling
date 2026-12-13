@@ -162,6 +162,7 @@ class LabelFile:
         pre_document_digest=None,
         before_write=None,
         image_source_path=None,
+        retry_busy=False,
     ):
         if image_data is not None:
             image_data = base64.b64encode(image_data).decode("utf-8")
@@ -211,6 +212,7 @@ class LabelFile:
                 allowed_root=osp.dirname(osp.abspath(filename)),
                 image_source_path=image_source_path,
                 before_write=before_write,
+                retry_busy=retry_busy,
             )
             self.filename = filename
             self.document_digest = result.document_digest
