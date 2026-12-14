@@ -144,6 +144,10 @@ class SavePauseBar(QtWidgets.QFrame):
             != current.raw_file_sha256
         ):
             raise ValueError("会话标注或图片已变化，请重新核对")
+        context = self.controller.widget.auto_labeling_host_context
+        validate = getattr(context, "validate_label_for_adoption", None)
+        if validate is not None:
+            validate(document, image.width(), image.height())
         pil = utils.img_data_to_pil(label.image_data)
         pil.load()
         name = os.path.basename(head.source_image_path or head.image_path)

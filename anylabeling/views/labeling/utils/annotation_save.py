@@ -601,7 +601,8 @@ class AnnotationSaveController(QtCore.QObject):
                 head.target, pending, prepared.current
             )
         except Exception as exc:
-            self.widget.status(f"未采用，已保留草稿：{exc}")
+            name = os.path.basename(head.source_image_path or head.image_path) if head else ""
+            self.widget.status(f"{name} 未采用，已保留草稿：{exc}")
             return False
 
         # Only now is the reviewed revision durable. Leave other drafts and
@@ -632,12 +633,7 @@ class AnnotationSaveController(QtCore.QObject):
         )
         if self._current(head):
             prepared.display = display
-            keep = widget._config["keep_prev"]
-            try:
-                widget._config["keep_prev"] = False
-                widget.load_file(head.image_path, _prepared=prepared)
-            finally:
-                widget._config["keep_prev"] = keep
+            widget.load_file(head.image_path, _prepared=prepared)
         else:
             widget.empty_annotation_controller.accept_checkpoint(
                 context, head.image_path, display

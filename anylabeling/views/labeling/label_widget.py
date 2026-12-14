@@ -64,7 +64,7 @@ from .utils.auto_labeling_commit_bridge import (
 from .utils.auto_labeling_i18n import auto_labeling_text_v1, review_text_v1
 from .utils.empty_annotation import EmptyAnnotationController
 from .utils.annotation_save import AnnotationSaveController, format_save_failure
-from .utils.annotation_load import AnnotationLoadController
+from .utils.annotation_load import AnnotationLoadController, load_display
 from .utils.interaction_performance import timed
 from .widgets.annotation_progress import AnnotationProgressBanner
 from .widgets import (
@@ -5224,17 +5224,35 @@ class LabelingWidget(LabelDialog):
             if self.label_file.flags is not None:
                 flags.update(self.label_file.flags)
         self.load_flags(flags)
+        display = None
         if _prepared is not None:
             self.annotation_commit_bridge.bind_prepared_label(
                 label_file, _prepared.current, _prepared.target
             )
+            display = _prepared.display
         else:
-            self.annotation_commit_bridge.record_loaded_label(label_file)
+            bridge = self.annotation_commit_bridge
+            current = bridge.record_loaded_label(label_file)
+            context = self.auto_labeling_host_context
+            if (
+                current.presence == "VALID_EMPTY"
+                and hasattr(context, "read_annotation_display_snapshot")
+            ):
+                target = bridge.loaded_save_target or bridge._target(filename)
+                display = load_display(context, target, current)
 
         if _prepared is not None and _prepared.draft is None:
             self._annotation_edit_generation += 1
         # load shapes
-        if self._config["keep_prev"] and self.no_shape():
+        if (
+            self._config["keep_prev"]
+            and self.no_shape()
+            and (_prepared is None or _prepared.draft is None)
+            and not (display and (
+                display["status"] == "confirmed_empty"
+                or display.get("preserve_empty_label")
+            ))
+        ):
             self.load_shapes(
                 prev_shapes, replace=False, update_last_label=False
             )
@@ -5302,11 +5320,10 @@ class LabelingWidget(LabelDialog):
 
         if _prepared is not None:
             self.annotation_save_controller.restore_loaded(_prepared.draft)
-            if _prepared.display is not None and not self.dirty:
-                self.empty_annotation_controller.accept_checkpoint(
-                    self.auto_labeling_host_context, self.filename,
-                    _prepared.display,
-                )
+        if display is not None and not self.dirty:
+            self.empty_annotation_controller.accept_checkpoint(
+                self.auto_labeling_host_context, self.filename, display
+            )
         return True
 
     # QT Overload

@@ -32,6 +32,30 @@ class PreparedLoad:
     display: object = None
 
 
+def load_display(context, target, current):
+    """Use inheritance and review information only for this exact image version."""
+    image_id = target["image_id"]
+
+    def matches(snapshot):
+        return (
+            snapshot is not None
+            and snapshot["image_id"] == image_id
+            and snapshot["revision"] == target["item_revision"]
+            and snapshot["document_digest"] == current.document_digest
+            and snapshot["semantic_digest"] == current.semantic_digest
+        )
+
+    display = getattr(context, "_initial_display_snapshots", {}).get(image_id)
+    if matches(display):
+        return display
+    reader = getattr(context, "read_annotation_display_snapshot", None)
+    if current.presence == "VALID_EMPTY" and callable(reader):
+        display = reader(image_id)
+        if matches(display):
+            return display
+    return None
+
+
 def prepare_load(filename, output_dir, context, draft=None):
     label_path = os.path.splitext(filename)[0] + LabelFile.suffix
     if output_dir:
@@ -73,7 +97,8 @@ def prepare_load(filename, output_dir, context, draft=None):
         target = baseline(filename) if callable(baseline) else None
         # Reuse only a frozen, observed document/revision pair. This hint is
         # never save authority: prepare validates the item revision and disk.
-        if (target is None
+        # Confirming an existing empty label can change only its revision.
+        if (target is None or before.presence == "VALID_EMPTY"
                 or target["document_digest"] != before.document_digest
                 or target["semantic_digest"] != before.semantic_digest):
             target = AnnotationCommitBridgeV1(owner)._target(filename)
@@ -90,10 +115,7 @@ def prepare_load(filename, output_dir, context, draft=None):
             # Only dictionaries, bytes and independently owned images cross
             # the boundary. Shape/QPoint instances are rebuilt by the GUI.
             label.shapes = [shape.to_dict() for shape in label.shapes]
-        display = getattr(context, "_initial_display_snapshots", {}).get(target["image_id"])
-        if display and (display["document_digest"] != current.document_digest
-                        or display["revision"] != target["item_revision"]):
-            display = None
+        display = load_display(context, target, current)
         return PreparedLoad(
             filename, label_path, label, image_data, image, pil_image,
             current, target, display=display,
