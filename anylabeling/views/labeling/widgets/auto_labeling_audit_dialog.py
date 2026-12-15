@@ -29,6 +29,7 @@ class AuditInteractionGuard:
     )
     _TRANSACTION_ACTION_NAMES = (
         "save",
+        "delete_file",
         "delete",
         "undo",
         "undo_last_point",
@@ -67,7 +68,10 @@ class AuditInteractionGuard:
         if self._active:
             return
         actions = getattr(self.widget, "actions", None)
+        deletion = getattr(self.widget, "project_image_deletion", None)
         for name in self._ACTION_NAMES:
+            if deletion and name == "delete_image_file":
+                continue
             action = getattr(actions, name, None)
             if action is not None and callable(
                 getattr(action, "setEnabled", None)
@@ -75,6 +79,8 @@ class AuditInteractionGuard:
                 self._states.append((action, action.isEnabled()))
                 action.setEnabled(False)
         for control_name in ("file_list_widget", "auto_labeling_widget"):
+            if deletion and control_name == "file_list_widget":
+                continue
             control = getattr(self.widget, control_name, None)
             if control is not None and callable(
                 getattr(control, "setEnabled", None)
@@ -174,6 +180,17 @@ class _StagedAuditOperationWorker(QtCore.QObject):
                 self._summary.get("stale", 0)
                 + self._summary.pop("conflict", 0)
             )
+            # The project snapshot normally omits marked images already.
+            # Keep the UI's frozen selection authoritative for older clients.
+            excluded = payload.get("excluded", ())
+            if excluded:
+                for row in items:
+                    if row["image_id"] in excluded:
+                        self._views.pop(row["image_id"], None)
+                        key = self._summary_key(row)
+                        if key in self._summary:
+                            self._summary[key] -= 1
+                items = list(self._views.values())
             self._update_pending_count()
             if kind == "batch_prepare":
                 return {"items": items, "summary": dict(self._summary)}
@@ -182,7 +199,8 @@ class _StagedAuditOperationWorker(QtCore.QObject):
                     "items": [], "item": None,
                     "summary": dict(self._summary),
                 }
-            item = self._read_item(items[0]["image_id"])
+            target = self._review_target(items, payload)
+            item = self._read_item(target["image_id"])
             self._remember_view(item)
             return {
                 "items": items,
@@ -223,6 +241,29 @@ class _StagedAuditOperationWorker(QtCore.QObject):
         if kind == "batch_approve":
             return self._approve_batch(payload)
         raise ValueError(f"unknown audit operation: {kind}")
+
+    @staticmethod
+    def _review_target(items, payload):
+        focus = payload.get("focus")
+        if focus:
+            for item in items:
+                if item["image_id"] == focus:
+                    return item
+        after = payload.get("after")
+        if after is None:
+            return items[0]
+        deferred = payload.get("deferred", ())
+        candidates = [
+            item for item in items
+            if item["image_id"] not in deferred
+            and item["review_status"] in {
+                "pending", "needs_fix", "stale", "conflict"
+            }
+        ]
+        return next(
+            (item for item in candidates if item["sequence"] > after),
+            (candidates or items)[0],
+        )
 
     def _approve_batch(self, payload):
         candidates = payload["items"]
@@ -775,6 +816,7 @@ class StagedAuditUiSession(QtCore.QObject):
         else:
             self.dialog = self.dialog_class(widget)
         self.guard = AuditInteractionGuard(widget)
+        self.deletion = getattr(widget, "project_image_deletion", None)
         self.items = []
         self.current_image_id = None
         self._item_presented = False
@@ -825,7 +867,16 @@ class StagedAuditUiSession(QtCore.QObject):
             and not getattr(self.widget, "auto_labeling_commit_blocked", False)
         ))
 
-    def begin(self):
+    def begin(self, *, resume=None):
+        focus = None
+        if resume:
+            focus, deferred, presented, observation = resume
+            self._deferred_ids.update(deferred)
+            if presented and self.deletion.current == focus:
+                self.items = [presented]
+                self.current_image_id = focus
+                self._item_presented = True
+                self._displayed_observation = observation
         if not self._start_worker():
             return False
         self.guard.activate()
@@ -838,11 +889,48 @@ class StagedAuditUiSession(QtCore.QObject):
             panel_presenter(self.dialog)
         else:
             self.dialog.show()
-        if self._submit("begin", {}):
+        if self._submit("begin", {"focus": focus}):
             return True
         self._finish_requested = True
         self._begin_shutdown()
         return False
+
+    def deletion_idle(self):
+        return (
+            self.is_idle() and not self._closed and not self._finish_requested
+            and not self.guard._transaction_busy
+        )
+
+    def preview_pending(self, path):
+        if not self.deletion_idle() or not self.deletion:
+            return False
+        try:
+            if not self._resolve_dirty_navigation():
+                return False
+            self._item_presented = False
+            self.dialog.setEnabled(False)
+            if self.widget.load_file(path):
+                return True
+        except Exception as exc:
+            self._warn(exc)
+        self.refresh_after_deletion(self.current_image_id)
+        return False
+
+    def refresh_after_deletion(self, focus=None):
+        """Refresh the same audit, without writing a decision or a defer."""
+        current = self._cached_item(self.current_image_id)
+        self.dialog.setEnabled(True)
+        self.widget.right_sidebar_tabs.setCurrentWidget(
+            self.widget.audit_sidebar_page
+        )
+        if self.deletion.readonly:
+            self._item_presented = False
+            self.deletion.release_controls()
+        return self._submit("begin", {
+            "focus": focus,
+            "after": current["sequence"] if current else None,
+            "deferred": frozenset(self._deferred_ids),
+        })
 
     def _start_worker(self):
         if self.worker_thread is not None or self._closed:
@@ -885,6 +973,8 @@ class StagedAuditUiSession(QtCore.QObject):
             "kind": kind,
         }
         self._set_operation_busy(True)
+        if self.deletion and kind in {"begin", "batch_prepare"}:
+            payload = dict(payload, excluded=self.deletion.pending)
         self._execute_requested.emit(operation_id, kind, dict(payload))
         return True
 
@@ -899,6 +989,8 @@ class StagedAuditUiSession(QtCore.QObject):
         self.dialog.set_busy(
             busy, finishing=self._finish_requested, stage=stage
         )
+        if self.deletion:
+            self.deletion.refresh_controls()
 
     @QtCore.pyqtSlot(int, object)
     def _on_operation_completed(self, operation_id, result):
@@ -931,6 +1023,34 @@ class StagedAuditUiSession(QtCore.QObject):
             return None
         self._active_operation = None
         return operation
+
+    def _apply_review_snapshot(self, result):
+        old = self._cached_item(self.current_image_id)
+        self.items = list(result["items"])
+        self._summary = result["summary"]
+        if (
+            self.deletion and old and self._item_presented
+            and self.deletion.current == self.current_image_id
+            and self.current_image_id not in self.deletion.pending
+        ):
+            # Undo and cancelled close must not reload this image's draft.
+            if not self._cached_item(self.current_image_id):
+                self._merge_items([old])
+            self._publish_pending_count(self.current_image_id)
+            self._refresh_display()
+            return
+        if not self.items:
+            self.current_image_id = None
+            self._item_presented = False
+            self.guard.set_transaction_busy(False)
+            if self.deletion and self.deletion.current in self.deletion.pending:
+                self.deletion.clear_display()
+            self._round_complete = True
+            self.dialog.set_complete(self._summary)
+            self._publish_pending_count()
+            return
+        self._publish_pending_count(result["item"].get("image_id"))
+        self._present_item(result["item"])
 
     def _apply_operation_result(self, kind, result):
         if kind == "batch_prepare":
@@ -965,7 +1085,13 @@ class StagedAuditUiSession(QtCore.QObject):
             self._batch_cancel = None
             self._merge_items(result["items"])
             self._summary = result["summary"]
-            self._publish_pending_count()
+            self._publish_pending_count(
+                image_ids=(
+                    tuple(item["image_id"] for item in result["items"])
+                    if self.deletion
+                    else None
+                )
+            )
             self._refresh_display()
             if not self._summary.get("pending_review"):
                 self._round_complete = True
@@ -992,15 +1118,7 @@ class StagedAuditUiSession(QtCore.QObject):
                 self._start_next_pending()
             return
         if kind == "begin":
-            self.items = list(result["items"])
-            self._summary = result["summary"]
-            if not self.items:
-                self._round_complete = True
-                self.dialog.set_complete(self._summary)
-                self._publish_pending_count()
-                return
-            self._publish_pending_count(result["item"].get("image_id"))
-            self._present_item(result["item"])
+            self._apply_review_snapshot(result)
             return
         for updated in result.get("items", []):
             self._remember_item(updated)
@@ -1157,6 +1275,8 @@ class StagedAuditUiSession(QtCore.QObject):
                 hashlib.sha256(image_data).hexdigest()
             )
         self._refresh_display(item)
+        if self.deletion:
+            self.deletion.refresh_controls()
 
     def _refresh_display(self, item=None, *, clear_error=True):
         if self._closed or self.current_image_id is None:
@@ -1190,6 +1310,10 @@ class StagedAuditUiSession(QtCore.QObject):
         )
 
     def _can_act(self):
+        if self.deletion and (
+            self.deletion.readonly or self.current_image_id in self.deletion.pending
+        ):
+            return False
         return (
             not self._closed and not self._finish_requested
             and self.is_idle() and not self._round_complete
@@ -1431,9 +1555,21 @@ class StagedAuditUiSession(QtCore.QObject):
 
     def _begin_shutdown(self):
         if not self._closed:
+            if self.deletion and self._shutdown_generation is not None:
+                # Keep the actual displayed observation, not a fresh digest:
+                # cancelling a close must preserve edits and conflict checks.
+                state = (
+                    self.current_image_id,
+                    frozenset(self._deferred_ids),
+                    self._current_item() if self._item_presented else None,
+                    dict(self._displayed_observation),
+                )
+                self.widget._delete_review_resume = (self.client, state)
             self._closed = True
             self._set_operation_busy(False)
             self.guard.release()
+            if self.deletion:
+                self.deletion.displayed()
             self.dialog.allow_close()
             self.dialog.close()
         thread = self.worker_thread
@@ -1483,14 +1619,20 @@ class StagedAuditUiSession(QtCore.QObject):
                 lambda: self.safe_to_close.emit(generation),
             )
 
-    def _publish_pending_count(self, image_id=None):
+    def _publish_pending_count(self, image_id=None, *, image_ids=None):
         refresh_counts = getattr(
             self.widget,
             "refresh_auto_labeling_pending_review_counts",
             None,
         )
-        if callable(refresh_counts) and refresh_counts(image_id) is not None:
-            return
+        if callable(refresh_counts):
+            counts = (
+                refresh_counts(image_ids=image_ids)
+                if image_ids is not None
+                else refresh_counts(image_id)
+            )
+            if counts is not None:
+                return
         if self._summary is None:
             return
         count = self._summary.get("pending_review")

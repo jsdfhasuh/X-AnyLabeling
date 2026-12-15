@@ -8,6 +8,7 @@ from anylabeling.services.auto_labeling.prediction_runner import (
     PredictionRunner,
 )
 from anylabeling.views.labeling.utils.auto_labeling_host import (
+    image_pending_delete,
     validate_auto_labeling_host_context,
 )
 from anylabeling.views.labeling.utils.auto_labeling_i18n import (
@@ -86,6 +87,18 @@ def continuous_auto_labeling_settings_v1(config):
         if raw.get(field) in allowed:
             result[field] = raw[field]
     return result
+
+
+def _candidate_counts(summary, selection):
+    if "ranges" not in summary:
+        return None
+    count, existing = summary["ranges"][selection["range"]]
+    if (
+        selection["filter"] == "ONLY_WITHOUT_VALID_ANNOTATION"
+        or selection["write_policy"] == "SKIP_EXISTING"
+    ):
+        return count - existing, 0
+    return count, existing
 
 
 class _LocalizedRunView:
@@ -239,6 +252,9 @@ class ContinuousRunSetupDialog(_LocalizedRunView, QtWidgets.QDialog):
             self.text("host_prepare_failure"),
             QtWidgets.QLabel(str(self.summary.get("host_prepare_failed", 0))),
         )
+        if "ranges" in self.summary:
+            self.candidate_label = QtWidgets.QLabel()
+            form.addRow(self.text("eligible_images"), self.candidate_label)
         layout.addLayout(form)
 
         buttons = QtWidgets.QDialogButtonBox()
@@ -267,6 +283,21 @@ class ContinuousRunSetupDialog(_LocalizedRunView, QtWidgets.QDialog):
         )
         self.mode_combo.currentIndexChanged.connect(self._select_mode)
         self._sync_delay_mode(self.delay_spin.value())
+        if "ranges" in self.summary:
+            for combo in (
+                self.range_combo,
+                self.write_policy_combo,
+                self.filter_combo,
+            ):
+                combo.currentIndexChanged.connect(self._refresh_candidates)
+            self._refresh_candidates()
+
+    def _refresh_candidates(self):
+        count, _ = _candidate_counts(self.summary, self.selected_values())
+        self.start_button.setEnabled(count > 0)
+        self.candidate_label.setText(
+            str(count) if count else self.text("no_eligible_images")
+        )
 
     def _select_mode(self):
         self.delay_spin.setValue(
@@ -720,6 +751,27 @@ class FastRunUiSession(_LocalizedRunView, QtCore.QObject):
             self._handle_start_failure(exc)
             return False
 
+    def _confirm_selection(self, preview, selected):
+        counts = _candidate_counts(preview, selected)
+        if counts is not None and not counts[0]:
+            self.labeling_widget.status(self.text("no_eligible_images"))
+            return None
+        affected = counts[1] if counts else preview["existing_annotation"]
+        if selected["write_policy"] == "FORCE_REPLACE" and affected > 0:
+            answer = QtWidgets.QMessageBox.warning(
+                self.labeling_widget,
+                self.text("replace_confirmation_title"),
+                self.text(
+                    "replace_confirmation",
+                    count=affected,
+                ),
+                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+                QtWidgets.QMessageBox.No,
+            )
+            if answer != QtWidgets.QMessageBox.Yes:
+                return None
+        return True
+
     def _prepare_options(self):
         model_config = self.auto_widget.model_manager.loaded_model_config
         if type(model_config) is not dict or model_config.get("model") is None:
@@ -760,8 +812,11 @@ class FastRunUiSession(_LocalizedRunView, QtCore.QObject):
 
         anchor_id = self._current_anchor_id(context)
         preview = self._preview_summary(
-            context, image_paths, self.labeling_widget.output_dir
+            context, image_paths, self.labeling_widget.output_dir, anchor_id
         )
+        if "ranges" in preview and not preview["workset_total"]:
+            self.labeling_widget.status(self.text("no_eligible_images"))
+            return None
         model_name = parameters.get("model_name") or parameters["model_type"]
         conf = parameters.get("confidence_threshold")
         iou = parameters.get("iou_threshold")
@@ -790,22 +845,8 @@ class FastRunUiSession(_LocalizedRunView, QtCore.QObject):
         if dialog.exec_() != QtWidgets.QDialog.Accepted:
             return None
         selected = dialog.selected_values()
-        if (
-            selected["write_policy"] == "FORCE_REPLACE"
-            and preview["existing_annotation"] > 0
-        ):
-            answer = QtWidgets.QMessageBox.warning(
-                self.labeling_widget,
-                self.text("replace_confirmation_title"),
-                self.text(
-                    "replace_confirmation",
-                    count=preview["existing_annotation"],
-                ),
-                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
-                QtWidgets.QMessageBox.No,
-            )
-            if answer != QtWidgets.QMessageBox.Yes:
-                return None
+        if not self._confirm_selection(preview, selected):
+            return None
         delay = validate_sequence_delay_seconds_v1(selected["delay_seconds"])
         if delay == 0.0 and not capability.supports_fast_sequence:
             raise FastControllerError("fast_sequence_not_supported")
@@ -850,7 +891,37 @@ class FastRunUiSession(_LocalizedRunView, QtCore.QObject):
         )
 
     @staticmethod
-    def _preview_summary(context, image_paths, output_dir):
+    def _preview_summary(context, image_paths, output_dir, anchor_id=None):
+        if getattr(context, "project_image_deletion_enabled", False):
+            ranges = {"ALL_IMAGES": [0, 0], "CURRENT_TO_END": [0, 0]}
+            records = sorted(
+                context.image_records_by_path.values(),
+                key=lambda record: _record_value(record, "manifest_sequence"),
+            )
+            total = 0
+            from_current = False
+            for record in records:
+                image_id = _record_value(record, "image_id")
+                from_current |= image_id == anchor_id
+                if image_pending_delete(context, image_id):
+                    continue
+                total += 1
+                path = _record_value(record, "canonical_session_label_path")
+                state = resolve_existing_label(path).presence
+                if state == "INVALID":
+                    continue
+                for key, counts in ranges.items():
+                    if key == "ALL_IMAGES" or from_current:
+                        counts[0] += 1
+                        counts[1] += state in {"VALID_EMPTY", "VALID_NONEMPTY"}
+            return {
+                "workset_total": total,
+                "existing_annotation": ranges["ALL_IMAGES"][1],
+                "host_prepare_failed": (
+                    getattr(context, "_workset_summary", {}) or {}
+                ).get("host_prepare_failed", 0),
+                "ranges": ranges,
+            }
         if context is None:
             label_paths = []
             for image_path in image_paths:

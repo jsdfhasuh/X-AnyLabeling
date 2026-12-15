@@ -3,8 +3,8 @@ import json
 import os.path as osp
 from PIL import Image
 
-from PyQt5 import QtWidgets
-from PyQt5.QtCore import Qt, QTimer
+from PyQt5 import QtGui, QtWidgets
+from PyQt5.QtCore import QSignalBlocker, Qt, QTimer
 from PyQt5.QtWidgets import (
     QVBoxLayout,
     QProgressDialog,
@@ -25,6 +25,9 @@ from anylabeling.services.auto_labeling import (
 from anylabeling.views.labeling.logger import logger
 from anylabeling.views.labeling.shape import Shape
 from anylabeling.views.labeling.utils._io import io_open
+from anylabeling.views.labeling.utils.auto_labeling_host import (
+    pending_image_path,
+)
 from anylabeling.views.labeling.utils.auto_labeling_i18n import (
     auto_labeling_text_v1,
 )
@@ -183,8 +186,15 @@ def load_existing_shapes(image_file):
 def finish_processing(self, progress_dialog):
     target_index = self.current_index
     target_file = self.image_list[self.current_index]
-    self.import_image_folder(osp.dirname(target_file), load=False)
-    self.file_list_widget.setCurrentRow(target_index)
+    if getattr(self, "project_image_deletion", None):
+        # Reimporting the session directory would lose IDs, statuses and
+        # mark visibility, and reorder a project workset by filename.
+        with QSignalBlocker(self.file_list_widget):
+            self.file_list_widget.setCurrentRow(target_index)
+        self.load_file(target_file)
+    else:
+        self.import_image_folder(osp.dirname(target_file), load=False)
+        self.file_list_widget.setCurrentRow(target_index)
 
     del self.text_prompt
     del self.run_tracker
@@ -205,7 +215,22 @@ def cancel_operation(self):
     self.cancel_processing = True
 
 
+def _pending(widget, image_file):
+    context = getattr(widget, "auto_labeling_host_context", None)
+    return pending_image_path(context, image_file)
+
+
+def _legacy_indices(widget, start):
+    return [
+        index
+        for index, path in enumerate(widget.image_list)
+        if index >= start and not _pending(widget, path)
+    ]
+
+
 def save_auto_labeling_result(self, image_file, auto_labeling_result):
+    if _pending(self, image_file):
+        return
     try:
         label_file = osp.splitext(image_file)[0] + ".json"
         if self.output_dir:
@@ -259,6 +284,9 @@ def save_auto_labeling_result(self, image_file, auto_labeling_result):
 
         with io_open(label_file, "w") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
+        if getattr(self, "project_image_deletion", None):
+            row = self.fn_to_index[image_file]
+            self.file_list_widget.item(row).setCheckState(Qt.Checked)
 
     except Exception as e:
         logger.error(
@@ -281,7 +309,9 @@ def process_next_image(self, progress_dialog, batch=True):
     model = self.auto_labeling_widget.model_manager.loaded_model_config[
         "model"
     ]
-    total_images = len(self.image_list)
+    paths = self.image_list
+    indices = _legacy_indices(self, self.image_index)
+    total_images = len(indices)
     self._progress_dialog = progress_dialog
     manager = self.auto_labeling_widget.model_manager
     acquire_lease = getattr(manager, "acquire_inference_lease", None)
@@ -297,16 +327,18 @@ def process_next_image(self, progress_dialog, batch=True):
     try:
         if lease_token is None:
             raise RuntimeError("inference_lease_busy")
-        while (self.image_index < total_images) and (
-            not self.cancel_processing
-        ):
-            image_file = self.image_list[self.image_index]
-            current_progress = self.image_index + 1
+        for current_progress, index in enumerate(indices, 1):
+            if self.cancel_processing:
+                break
+            self.image_index = index
+            image_file = paths[index]
             progress_dialog.setValue(current_progress)
             progress_dialog.setLabelText(
                 f"Progress: {current_progress}/{total_images}"
             )
             QApplication.processEvents()
+            if self.cancel_processing or _pending(self, image_file):
+                continue
 
             batch_processing_mode = "default"
             if model_type == "remote_server":
@@ -321,10 +353,14 @@ def process_next_image(self, progress_dialog, batch=True):
                 self.load_file(self.filename)
                 batch = False
 
+            image = self.image
+            if batch and getattr(self, "project_image_deletion", None):
+                # Never send the displayed canvas as another file's pixels.
+                image = QtGui.QImage(image_file)
             if self.text_prompt:
                 auto_labeling_result = (
                     self.auto_labeling_widget.model_manager.predict_shapes(
-                        self.image,
+                        image,
                         image_file,
                         text_prompt=self.text_prompt,
                         batch=batch,
@@ -334,7 +370,7 @@ def process_next_image(self, progress_dialog, batch=True):
             elif self.run_tracker:
                 auto_labeling_result = (
                     self.auto_labeling_widget.model_manager.predict_shapes(
-                        self.image,
+                        image,
                         image_file,
                         run_tracker=self.run_tracker,
                         batch=batch,
@@ -355,7 +391,7 @@ def process_next_image(self, progress_dialog, batch=True):
 
                 auto_labeling_result = (
                     self.auto_labeling_widget.model_manager.predict_shapes(
-                        self.image,
+                        image,
                         image_file,
                         batch=batch,
                         existing_shapes=existing_shapes,
@@ -390,12 +426,16 @@ def process_next_image(self, progress_dialog, batch=True):
 
 def show_progress_dialog_and_process(self):
     self.cancel_processing = False
+    count = len(_legacy_indices(self, self.image_index))
+    if not count:
+        self.status(auto_labeling_text_v1("no_eligible_images", self._config))
+        return
 
     progress_dialog = QProgressDialog(
         self.tr("Processing..."),
         self.tr("Cancel"),
         0,
-        len(self.image_list),
+        count,
         self,
     )
     progress_dialog.setWindowModality(Qt.WindowModal)
@@ -403,15 +443,8 @@ def show_progress_dialog_and_process(self):
     progress_dialog.setMinimumWidth(400)
     progress_dialog.setMinimumHeight(150)
 
-    initial_progress = (
-        self.image_index + 1
-        if self.image_index < len(self.image_list)
-        else len(self.image_list)
-    )
-    progress_dialog.setValue(initial_progress)
-    progress_dialog.setLabelText(
-        f"Progress: {initial_progress}/{len(self.image_list)}"
-    )
+    progress_dialog.setValue(0)
+    progress_dialog.setLabelText(f"Progress: 0/{count}")
     progress_bar = progress_dialog.findChild(QtWidgets.QProgressBar)
 
     if progress_bar:
@@ -429,7 +462,7 @@ def show_progress_dialog_and_process(self):
 
         def update_progress(value):
             if batch_processing_mode != "video":
-                progress_dialog.setLabelText(f"{value}/{len(self.image_list)}")
+                progress_dialog.setLabelText(f"{value}/{count}")
 
         progress_bar.valueChanged.connect(update_progress)
 
@@ -495,6 +528,50 @@ def show_progress_dialog_and_process(self):
     QTimer.singleShot(200, lambda: process_next_image(self, progress_dialog))
 
 
+def _select_legacy_start(widget, current):
+    if getattr(widget, "project_image_deletion", None):
+        eligible = _legacy_indices(widget, 0)
+        if not eligible:
+            widget.status(
+                auto_labeling_text_v1("no_eligible_images", widget._config)
+            )
+            return None
+        box = QtWidgets.QMessageBox(widget)
+        box.setWindowTitle(auto_labeling_text_v1("legacy_range", widget._config))
+        box.setText(auto_labeling_text_v1("legacy_range", widget._config))
+        all_images = box.addButton(
+            auto_labeling_text_v1("legacy_all", widget._config,
+                                  count=len(eligible)),
+            box.AcceptRole,
+        )
+        if current:
+            from_current = box.addButton(
+                auto_labeling_text_v1(
+                    "legacy_from", widget._config,
+                    count=sum(i >= current for i in eligible),
+                ),
+                box.AcceptRole,
+            )
+            box.setDefaultButton(from_current)
+        box.addButton(box.Cancel)
+        box.exec_()
+        if box.clickedButton() is all_images:
+            return 0
+        if current and box.clickedButton() is from_current:
+            return current
+        return None
+
+    response = QtWidgets.QMessageBox()
+    response.setIcon(QtWidgets.QMessageBox.Warning)
+    response.setWindowTitle(widget.tr("Confirmation"))
+    response.setText(widget.tr("Do you want to process all images?"))
+    response.setStandardButtons(
+        QtWidgets.QMessageBox.Cancel | QtWidgets.QMessageBox.Ok
+    )
+    response.setStyleSheet(get_msg_box_style())
+    return current if response.exec_() == QtWidgets.QMessageBox.Ok else None
+
+
 def run_all_images_legacy(self):
     if len(self.image_list) < 1:
         return
@@ -521,21 +598,13 @@ def run_all_images_legacy(self):
         )
         return
 
-    response = QtWidgets.QMessageBox()
-    response.setIcon(QtWidgets.QMessageBox.Warning)
-    response.setWindowTitle(self.tr("Confirmation"))
-    response.setText(self.tr("Do you want to process all images?"))
-    response.setStandardButtons(
-        QtWidgets.QMessageBox.Cancel | QtWidgets.QMessageBox.Ok
-    )
-    response.setStyleSheet(get_msg_box_style())
-    if response.exec_() != QtWidgets.QMessageBox.Ok:
+    current = self.fn_to_index.get(str(self.filename), 0)
+    start = _select_legacy_start(self, current)
+    if start is None:
         return
-
     logger.info("Start running all images...")
-
-    self.current_index = self.fn_to_index[str(self.filename)]
-    self.image_index = self.current_index
+    self.current_index = current
+    self.image_index = start
     self.text_prompt = ""
     self.run_tracker = False
 
@@ -593,6 +662,14 @@ def run_all_images_legacy(self):
 def run_all_images(self):
     """Route Ctrl+B to zero-delay sequence or preserve Legacy Batch."""
 
+    if getattr(self, "project_image_deletion", None):
+        if getattr(self, "auto_labeling_audit_active", False):
+            return False
+        if not _legacy_indices(self, 0):
+            self.status(
+                auto_labeling_text_v1("no_eligible_images", self._config)
+            )
+            return False
     auto_widget = self.auto_labeling_widget
     manager = auto_widget.model_manager
     model_config = manager.loaded_model_config

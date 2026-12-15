@@ -31,6 +31,7 @@ from anylabeling.views.labeling.utils.auto_labeling_run_store import (
     InMemoryCommitStoreV1,
 )
 
+from .auto_labeling_host import image_pending_delete
 from .auto_labeling_sequence import (
     FastRunOptionsV1,
     SequenceRunOptionsV1,
@@ -451,6 +452,16 @@ def create_host_sequence_activation_v1(context, options):
         if len(anchor_records) != 1:
             raise FastControllerError("current_anchor_image_id_not_found")
         anchor_sequence = _record_value(anchor_records[0], "manifest_sequence")
+    # Resolve the original anchor before removing pending images. Sequence
+    # numbers refer to the immutable manifest, not to the filtered queue.
+    records = [
+        record
+        for image_id, record in records_by_id.items()
+        if not image_pending_delete(context, image_id)
+    ]
+    if not records:
+        raise FastControllerError("host_workset_empty")
+    records_by_id = {_record_value(r, "image_id"): r for r in records}
     run_id = str(uuid.uuid4())
     now = _utc_now()
     items = []
@@ -1369,6 +1380,9 @@ class ContinuousAutoLabelingController(QtCore.QObject):
         try:
             self._set_run_state(phase="COMMITTING")
             self._set_phase("COMMITTING")
+            if image_pending_delete(self.host_context, request.image_id):
+                self._hard_fail("image_pending_deletion", request.image_id)
+                return
             result = commit_label_for_image_v1(
                 store=self.commit_store,
                 image_id=request.image_id,

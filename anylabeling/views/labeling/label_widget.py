@@ -155,6 +155,9 @@ class LabelingWidget(LabelDialog):
         self.pose_config = None
         self.pending_pose_class = None
         self.auto_labeling_host_context = get_auto_labeling_host_context()
+        self.project_image_deletion = None
+        self._project_embedded = False
+        self._delete_review_resume = None
 
         # see configs/anylabeling_config.yaml for valid configuration
         if config is None:
@@ -2004,7 +2007,7 @@ class LabelingWidget(LabelDialog):
         layout.setContentsMargins(0, 0, 0, 0)
 
         layout.addWidget(self.tools)
-        central_layout = QVBoxLayout()
+        self._central_layout = central_layout = QVBoxLayout()
         central_layout.setContentsMargins(0, 0, 0, 0)
         self.label_instruction = QLabel(self.get_labeling_instruction())
         self.label_instruction.setContentsMargins(0, 0, 0, 0)
@@ -2624,6 +2627,8 @@ class LabelingWidget(LabelDialog):
         utils.add_actions(self.menus.edit, actions + self.actions.editMenu)
 
     def set_dirty(self):
+        if getattr(self, "pending_image_read_only", False):
+            return
         self._annotation_edit_generation = (
             getattr(self, "_annotation_edit_generation", 0) + 1
         )
@@ -2676,6 +2681,9 @@ class LabelingWidget(LabelDialog):
         if self.filename is not None:
             current_index, total_count = self.get_image_progress_info()
             basename = osp.basename(str(self.filename))
+            deletion = getattr(self, "project_image_deletion", None)
+            if deletion:
+                basename = deletion.current_name() or basename
             title = f"{title} - {basename} [{current_index}/{total_count}]"
         self.parent.parent.setWindowTitle(title)
 
@@ -3507,6 +3515,9 @@ class LabelingWidget(LabelDialog):
         self.update_gid_box()
 
     def file_search_changed(self):
+        if self.project_image_deletion:
+            self.project_image_deletion.apply_filter()
+            return
         search_text = self.file_search.text()
         self.import_image_folder(
             self.last_open_dir,
@@ -3519,6 +3530,10 @@ class LabelingWidget(LabelDialog):
         if not items:
             return
         item = items[0]
+        deletion = self.project_image_deletion
+        if deletion and deletion.audit:
+            deletion.select_during_review(str(item.text()))
+            return
 
         loader = self.annotation_load_controller
         if loader.available():
@@ -4229,6 +4244,8 @@ class LabelingWidget(LabelDialog):
 
     @property
     def annotation_edit_allowed(self):
+        if getattr(self, "pending_image_read_only", False):
+            return False
         controller = getattr(self, "annotation_save_controller", None)
         return (controller is None or not controller.available()
                 or controller.edit_allowed)
@@ -4269,6 +4286,8 @@ class LabelingWidget(LabelDialog):
     @timed("annotation.save")
     def save_labels(self, filename, writer_kind="MANUAL_SAVE"):
         """Synchronous compatibility API; True always means durable success."""
+        if getattr(self, "pending_image_read_only", False):
+            return False
         if getattr(self, "annotation_save_blocked", False):
             return False
         label_file = LabelFile()
@@ -5054,7 +5073,11 @@ class LabelingWidget(LabelDialog):
             self.file_list_widget.currentRow()
             != self.fn_to_index[str(filename)]
         ):
-            if _prepared is not None or (loader is not None and loader.available()):
+            if (
+                _prepared is not None
+                or getattr(self, "project_image_deletion", None)
+                or (loader is not None and loader.available())
+            ):
                 with QtCore.QSignalBlocker(self.file_list_widget):
                     self.file_list_widget.setCurrentRow(
                         self.fn_to_index[str(filename)]
@@ -5085,6 +5108,15 @@ class LabelingWidget(LabelDialog):
                 },
             )
 
+        deletion = getattr(self, "project_image_deletion", None)
+        inherit = self._config["keep_prev"]
+        if deletion:
+            if (
+                not deletion.current or deletion.readonly or deletion.audit
+                or deletion.image_id(filename) in deletion.pending
+            ):
+                inherit = False
+            deletion.release_controls()
         self.reset_state(_for_load=_prepared is not None)
         self.canvas.setEnabled(False)
         if filename is None:
@@ -5200,7 +5232,7 @@ class LabelingWidget(LabelDialog):
             self._should_restore_navigator = False
             if self.navigator_dialog.isVisible():
                 self.update_navigator_viewport()
-        if self._config["keep_prev"]:
+        if inherit:
             prev_shapes = self.canvas.shapes
         self.canvas.load_pixmap(QtGui.QPixmap.fromImage(image))
 
@@ -5245,7 +5277,7 @@ class LabelingWidget(LabelDialog):
             self._annotation_edit_generation += 1
         # load shapes
         if (
-            self._config["keep_prev"]
+            inherit
             and self.no_shape()
             and (_prepared is None or _prepared.draft is None)
             and not (display and (
@@ -5324,6 +5356,8 @@ class LabelingWidget(LabelDialog):
             self.empty_annotation_controller.accept_checkpoint(
                 self.auto_labeling_host_context, self.filename, display
             )
+        if deletion:
+            deletion.displayed()
         return True
 
     # QT Overload
@@ -5406,7 +5440,9 @@ class LabelingWidget(LabelDialog):
             refresh_pending()
         return context
 
-    def refresh_auto_labeling_pending_review_counts(self, image_id=None):
+    def refresh_auto_labeling_pending_review_counts(
+        self, image_id=None, *, image_ids=None
+    ):
         """Apply host-owned Review counts without trusting process-local totals."""
         if getattr(self, "annotation_save_blocked", False):
             return
@@ -5416,7 +5452,11 @@ class LabelingWidget(LabelDialog):
         if not callable(refresh):
             return None
         try:
-            counts = refresh(image_id)
+            counts = (
+                refresh(image_ids=image_ids)
+                if image_ids is not None
+                else refresh(image_id)
+            )
         except Exception:
             return None
         if not isinstance(counts, dict):
@@ -5437,7 +5477,32 @@ class LabelingWidget(LabelDialog):
         )
         return counts
 
-    def start_auto_labeling_review(self, client=None):
+    def configure_project_image_deletion(self, *, embedded=True):
+        """Explicitly distinguish old embedded projects from standalone."""
+        self._project_embedded = embedded
+        if embedded and getattr(
+            self.auto_labeling_host_context,
+            "project_image_deletion_enabled", False,
+        ) and self.project_image_deletion is None:
+            from .utils.project_image_deletion import ProjectImageDeletion
+
+            self.project_image_deletion = ProjectImageDeletion(self)
+
+    @property
+    def pending_image_read_only(self):
+        deletion = getattr(self, "project_image_deletion", None)
+        return bool(deletion and deletion.read_only_display())
+
+    def resume_after_delete_review_cancel(self):
+        resume, self._delete_review_resume = self._delete_review_resume, None
+        if resume:
+            client, state = resume
+            return self.start_auto_labeling_review(client, resume=state)
+        if self.project_image_deletion:
+            self.project_image_deletion.bind_rows()
+        return False
+
+    def start_auto_labeling_review(self, client=None, *, resume=None):
         """Open staged review without loading a model or creating a run."""
         if getattr(self, "annotation_save_blocked", False):
             return False
@@ -5458,7 +5523,8 @@ class LabelingWidget(LabelDialog):
 
         session = StagedAuditUiSession(self, client)
         self._auto_labeling_audit_session = session
-        if session.begin():
+        started = session.begin(resume=resume) if resume else session.begin()
+        if started:
             return True
         self._auto_labeling_audit_session = None
         return False
@@ -5555,6 +5621,9 @@ class LabelingWidget(LabelDialog):
     def set_auto_labeling_images_ready(self, ready):
         if self.auto_labeling_host_context is not None:
             self.auto_labeling_host_context.images_ready = bool(ready)
+        deletion = getattr(self, "project_image_deletion", None)
+        if ready and deletion:
+            deletion.bind_rows()
         auto_widget = getattr(self, "auto_labeling_widget", None)
         if auto_widget is not None:
             auto_widget.set_images_ready(ready)
@@ -5786,12 +5855,17 @@ class LabelingWidget(LabelDialog):
         self.import_dropped_image_files(items)
 
     def load_recent(self, filename):
+        if getattr(self, "auto_labeling_audit_active", False):
+            return False
         if self.annotation_load_controller.available():
             return self.request_load_file(filename)
         if self.may_continue():
             self.load_file(filename)
 
     def open_checked_image(self, end_index, step, load=True):
+        deletion = getattr(self, "project_image_deletion", None)
+        if deletion:
+            return deletion.navigate(step, True, load=load)
         if load and self.annotation_load_controller.available():
             return self._request_filtered_annotation_load(step, True)
         if not self.may_continue():
@@ -5805,6 +5879,9 @@ class LabelingWidget(LabelDialog):
                 break
 
     def open_prev_unchecked_image(self):
+        deletion = getattr(self, "project_image_deletion", None)
+        if deletion:
+            return deletion.navigate(-1, self._config["switch_to_checked"])
         if self.annotation_load_controller.available():
             return self._request_filtered_annotation_load(
                 -1, self._config["switch_to_checked"]
@@ -5829,6 +5906,9 @@ class LabelingWidget(LabelDialog):
                 break
 
     def open_next_unchecked_image(self, _value=False):
+        deletion = getattr(self, "project_image_deletion", None)
+        if deletion:
+            return deletion.navigate(1, self._config["switch_to_checked"])
         if self.annotation_load_controller.available():
             return self._request_filtered_annotation_load(
                 1, self._config["switch_to_checked"]
@@ -5853,6 +5933,9 @@ class LabelingWidget(LabelDialog):
                 break
 
     def open_prev_image(self, _value=False):
+        deletion = getattr(self, "project_image_deletion", None)
+        if deletion:
+            return deletion.navigate(-1)
         if getattr(self, "auto_labeling_audit_active", False):
             return False
         if self.annotation_load_controller.available():
@@ -5873,6 +5956,9 @@ class LabelingWidget(LabelDialog):
                 self.load_file(filename)
 
     def open_next_image(self, _value=False, load=True):
+        deletion = getattr(self, "project_image_deletion", None)
+        if deletion:
+            return deletion.navigate(1, load=load)
         if getattr(self, "auto_labeling_audit_active", False):
             return False
         if load and self.annotation_load_controller.available():
@@ -5970,6 +6056,8 @@ class LabelingWidget(LabelDialog):
         return self.save_file(background=self.annotation_save_controller.available())
 
     def save_file(self, _value=False, *, background=False):
+        if getattr(self, "pending_image_read_only", False):
+            return False
         if getattr(self, "annotation_save_blocked", False) and not background:
             return False
         assert not self.image.isNull(), "cannot save empty image"
@@ -6133,6 +6221,8 @@ class LabelingWidget(LabelDialog):
         return image_file
 
     def delete_file(self):
+        if getattr(self, "pending_image_read_only", False):
+            return False
         if getattr(self, "annotation_save_blocked", False):
             return False
         mb = QtWidgets.QMessageBox
@@ -6196,6 +6286,18 @@ class LabelingWidget(LabelDialog):
         return False
 
     def delete_image_file(self):
+        deletion = getattr(self, "project_image_deletion", None)
+        if deletion:
+            return deletion.trigger()
+        if getattr(self, "_project_embedded", False):
+            from .utils.project_image_deletion import deletion_text
+
+            QtWidgets.QMessageBox.information(
+                self,
+                deletion_text(self, "Image deletion"),
+                deletion_text(self, "Delete images in the main window"),
+            )
+            return False
         if getattr(self, "auto_labeling_audit_active", False) or (
             self.auto_labeling_host_context is not None
         ):
@@ -6553,6 +6655,15 @@ class LabelingWidget(LabelDialog):
     @pyqtSlot()
     def new_shapes_from_auto_labeling(self, auto_labeling_result):
         """Apply auto labeling results to the current image."""
+        deletion = getattr(self, "project_image_deletion", None)
+        if deletion:
+            source = getattr(auto_labeling_result, "source_filename", None)
+            if (
+                self.pending_image_read_only or not source
+                or deletion.image_id(source) != deletion.current
+                or deletion.current in deletion.pending
+            ):
+                return
         if self.annotation_save_blocked:
             self.status("正在保存标注，本次推理结果未应用")
             return

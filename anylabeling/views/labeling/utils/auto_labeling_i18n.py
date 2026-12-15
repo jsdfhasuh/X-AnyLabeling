@@ -131,6 +131,11 @@ def _configured_text_v1(context, source, config):
 
 AUTO_LABELING_TEXT_V1 = MappingProxyType(
     {
+        "eligible_images": "Images to process",
+        "no_eligible_images": "No eligible images in this range.",
+        "legacy_range": "Select the images to process",
+        "legacy_all": "All images ({count})",
+        "legacy_from": "From current image ({count})",
         "continuous_entry": "Continuous auto-labeling...",
         "continuous_title": "Continuous auto-labeling",
         "run_mode": "Run mode",

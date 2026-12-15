@@ -12,6 +12,8 @@ from .interaction_performance import start_gui_probe
 
 
 STATUS_ROLE = QtCore.Qt.UserRole + 41
+NAME_ROLE = QtCore.Qt.UserRole + 42
+PENDING_ROLE = QtCore.Qt.UserRole + 43
 STATUS_TEXT = {
     "checking": "正在核对",
     "unlabeled": "未标注",
@@ -86,6 +88,11 @@ class AnnotationStatusDelegate(QtWidgets.QStyledItemDelegate):
 
     def initStyleOption(self, option, index):
         super().initStyleOption(option, index)
+        option.text = index.data(NAME_ROLE) or option.text
+        pending = index.data(PENDING_ROLE)
+        if pending:
+            option.text = f"[{pending}]  {option.text}"
+            option.font.setStrikeOut(True)
         status = index.data(STATUS_ROLE)
         if status:
             option.text = (
@@ -194,6 +201,8 @@ class EmptyAnnotationController(QtCore.QObject):
 
     def unavailable_reason(self):
         widget = self.widget
+        if getattr(widget, "pending_image_read_only", False):
+            return widget.project_image_deletion.text("Pending deletion (read only)")
         context = getattr(widget, "auto_labeling_host_context", None)
         if not getattr(context, "confirm_empty_annotations_enabled", False):
             return "仅支持目标检测的人工标注会话"

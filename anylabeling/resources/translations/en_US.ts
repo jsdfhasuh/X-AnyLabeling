@@ -5357,6 +5357,11 @@ Original images backed up to:
 </context>
 <context>
     <name>AutoLabelingPhase8</name>
+    <message><source>Images to process</source><translation>Images to process</translation></message>
+    <message><source>No eligible images in this range.</source><translation>No eligible images in this range.</translation></message>
+    <message><source>Select the images to process</source><translation>Select the images to process</translation></message>
+    <message><source>All images ({count})</source><translation>All images ({count})</translation></message>
+    <message><source>From current image ({count})</source><translation>From current image ({count})</translation></message>
     <message><source>Run mode</source><translation>Run mode</translation></message>
     <message><source>Cancel</source><translation>Cancel</translation></message>
     <message><source>Model</source><translation>Model</translation></message>
@@ -5742,5 +5747,27 @@ Original images backed up to:
         <source>Save the changes to this image before leaving?</source>
         <translation>Save the changes to this image before leaving?</translation>
     </message>
+</context>
+<context>
+    <name>ProjectImageDeletion</name>
+    <message><source>Clear current annotations</source><translation>Clear current annotations</translation></message>
+    <message><source>Clear annotations only; keep the image</source><translation>Clear annotations only; keep the image</translation></message>
+    <message><source>All</source><translation>All</translation></message>
+    <message><source>Normal</source><translation>Normal</translation></message>
+    <message><source>Pending deletion</source><translation>Pending deletion</translation></message>
+    <message><source>Undo</source><translation>Undo</translation></message>
+    <message><source>Return to review</source><translation>Return to review</translation></message>
+    <message><source>Pending deletion (read only)</source><translation>Pending deletion (read only)</translation></message>
+    <message><source>All images are marked for deletion</source><translation>All images are marked for deletion</translation></message>
+    <message><source>View pending images</source><translation>View pending images</translation></message>
+    <message><source>{count} pending deletion</source><translation>{count} pending deletion</translation></message>
+    <message><source>Restore image</source><translation>Restore image</translation></message>
+    <message><source>Remove the deletion mark for this image</source><translation>Remove the deletion mark for this image</translation></message>
+    <message><source>Mark for deletion</source><translation>Mark for deletion</translation></message>
+    <message><source>Confirm deletion on close</source><translation>Confirm deletion on close</translation></message>
+    <message><source>Marked for deletion: {name}</source><translation>Marked for deletion: {name}</translation></message>
+    <message><source>Image deletion</source><translation>Image deletion</translation></message>
+    <message><source>Could not update the list. Retry: {error}</source><translation>Could not update the list. Retry: {error}</translation></message>
+    <message><source>Delete images in the main window</source><translation>Delete images in the main window</translation></message>
 </context>
 </TS>

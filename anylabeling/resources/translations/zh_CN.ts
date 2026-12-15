@@ -6662,6 +6662,11 @@ Original images backed up to:
 </context>
 <context>
     <name>AutoLabelingPhase8</name>
+    <message><source>Images to process</source><translation>可处理图片</translation></message>
+    <message><source>No eligible images in this range.</source><translation>当前范围没有可处理图片。</translation></message>
+    <message><source>Select the images to process</source><translation>选择处理范围</translation></message>
+    <message><source>All images ({count})</source><translation>全部图片（{count} 张）</translation></message>
+    <message><source>From current image ({count})</source><translation>从当前开始（{count} 张）</translation></message>
     <message><source>Run mode</source><translation>运行方式</translation></message>
     <message><source>Cancel</source><translation>取消</translation></message>
     <message><source>Model</source><translation>当前模型</translation></message>
@@ -7047,5 +7052,27 @@ Original images backed up to:
         <source>Save the changes to this image before leaving?</source>
         <translation>离开当前图片前，是否保存修改？</translation>
     </message>
+</context>
+<context>
+    <name>ProjectImageDeletion</name>
+    <message><source>Clear current annotations</source><translation>清空当前标注</translation></message>
+    <message><source>Clear annotations only; keep the image</source><translation>只清空标注，保留图片</translation></message>
+    <message><source>All</source><translation>全部</translation></message>
+    <message><source>Normal</source><translation>正常</translation></message>
+    <message><source>Pending deletion</source><translation>待删除</translation></message>
+    <message><source>Undo</source><translation>撤销</translation></message>
+    <message><source>Return to review</source><translation>返回审核</translation></message>
+    <message><source>Pending deletion (read only)</source><translation>待删除 · 只读</translation></message>
+    <message><source>All images are marked for deletion</source><translation>全部图片已标记删除</translation></message>
+    <message><source>View pending images</source><translation>查看待删除图片</translation></message>
+    <message><source>{count} pending deletion</source><translation>待删除 {count} 张</translation></message>
+    <message><source>Restore image</source><translation>恢复图片</translation></message>
+    <message><source>Remove the deletion mark for this image</source><translation>取消这张图片的删除标记</translation></message>
+    <message><source>Mark for deletion</source><translation>标记删除</translation></message>
+    <message><source>Confirm deletion on close</source><translation>关闭时确认删除</translation></message>
+    <message><source>Marked for deletion: {name}</source><translation>已标记删除 {name}</translation></message>
+    <message><source>Image deletion</source><translation>图片删除</translation></message>
+    <message><source>Could not update the list. Retry: {error}</source><translation>无法更新待删除名单，请重试：{error}</translation></message>
+    <message><source>Delete images in the main window</source><translation>请回主界面删除图片</translation></message>
 </context>
 </TS>

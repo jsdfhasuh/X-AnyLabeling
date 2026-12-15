@@ -65,6 +65,21 @@ def _canonical(path):
     return os.path.normcase(os.path.realpath(os.path.abspath(path)))
 
 
+def image_pending_delete(context, image_id):
+    """One host predicate for both sequence and legacy inference."""
+    check = getattr(context, "is_image_pending_delete", None)
+    return bool(callable(check) and image_id and check(image_id))
+
+
+def pending_image_path(context, path):
+    if not path or not hasattr(context, "is_image_pending_delete"):
+        return False
+    record = context.image_records_by_path.get(os.path.normcase(path))
+    if record is None:
+        record = context.image_records_by_path.get(_canonical(path))
+    return image_pending_delete(context, _record_value(record, "image_id"))
+
+
 def _is_credential_url(value):
     try:
         parsed = urlsplit(value)

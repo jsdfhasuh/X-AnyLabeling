@@ -86,7 +86,7 @@ class ModelManager(QObject):
     prediction_started = pyqtSignal()
     prediction_finished = pyqtSignal()
     safe_to_close = pyqtSignal(int)
-    _legacy_payload_ready = pyqtSignal(object)
+    _legacy_payload_ready = pyqtSignal(object, object)
     request_next_files_requested = pyqtSignal()
     output_modes_changed = pyqtSignal(dict, str)
 
@@ -2285,10 +2285,11 @@ class ModelManager(QObject):
             description=payload.description,
         )
 
-    def deliver_auto_labeling_payload(self, payload):
+    def deliver_auto_labeling_payload(self, payload, filename=None):
         """Restore a plain payload only at the legacy canvas boundary."""
 
         result = self._payload_to_legacy_result(payload)
+        result.source_filename = filename
         self.new_auto_labeling_result.emit(result)
         return result
 
@@ -2517,6 +2518,7 @@ class ModelManager(QObject):
             if batch:
                 return auto_labeling_result
             else:
+                auto_labeling_result.source_filename = filename
                 self.new_auto_labeling_result.emit(auto_labeling_result)
                 self.new_model_status.emit(
                     self.tr("Finished inferencing AI model. Check the result.")
@@ -2557,7 +2559,7 @@ class ModelManager(QObject):
                 run_tracker=run_tracker,
                 existing_shapes=existing_shapes,
             )
-            self._legacy_payload_ready.emit(payload)
+            self._legacy_payload_ready.emit(payload, filename)
             self.new_model_status.emit(
                 self.tr("Finished inferencing AI model. Check the result.")
             )

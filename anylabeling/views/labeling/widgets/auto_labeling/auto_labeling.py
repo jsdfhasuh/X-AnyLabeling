@@ -943,6 +943,8 @@ class AutoLabelingWidget(QWidget):
 
     def run_prediction(self):
         """Run prediction"""
+        if getattr(self.parent, "pending_image_read_only", False):
+            return
         if getattr(self.parent, "annotation_save_blocked", False):
             return
         if self.parent.filename is not None:
@@ -967,6 +969,8 @@ class AutoLabelingWidget(QWidget):
 
     def run_vl_prediction(self):
         """Run visual-language prediction"""
+        if getattr(self.parent, "pending_image_read_only", False):
+            return
         if getattr(self.parent, "annotation_save_blocked", False):
             return
         if self.parent.filename is not None and self.edit_text:

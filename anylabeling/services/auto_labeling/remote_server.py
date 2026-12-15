@@ -262,6 +262,47 @@ class RemoteServer(Model):
             self.on_message(f"Remote server error: {e}")
             return AutoLabelingResult([], replace=self.replace)
 
+    @staticmethod
+    def _video_images(widget):
+        paths = getattr(widget, "image_list", [])
+        deletion = getattr(widget, "project_image_deletion", None)
+        if deletion:
+            pending = deletion.pending
+            return [p for p in paths if deletion.image_id(p) not in pending]
+        return paths
+
+    def _prompt_images(self, image_path):
+        widget = getattr(self, "_widget", None)
+        images = self._video_images(widget)
+        if getattr(widget, "project_image_deletion", None):
+            return images if image_path in images else []
+        if images:
+            return images
+        dir_path = Path(image_path).parent
+        valid_extensions = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+        all_images = [
+            str(file_path)
+            for file_path in dir_path.iterdir()
+            if file_path.is_file()
+            and file_path.suffix.lower() in valid_extensions
+        ]
+
+        try:
+            all_images.sort(
+                key=lambda p: int("".join(filter(str.isdigit, Path(p).name)))
+            )
+        except ValueError:
+            all_images.sort()
+
+        return all_images
+
+    def _propagation_images(self, widget):
+        images = self._video_images(widget)
+        if getattr(widget, "project_image_deletion", None):
+            if self.video_session_image_list != images:
+                raise ValueError("Image selection changed; repeat the prompt")
+        return images
+
     def _handle_video_prompt(self, image_path, text_prompt):
         """Handle video prompt: initialize or reuse session and add prompt.
 
@@ -276,32 +317,7 @@ class RemoteServer(Model):
             return AutoLabelingResult([], replace=self.replace)
 
         try:
-            image_list = []
-            widget = getattr(self, "_widget", None)
-            if widget:
-                image_list = getattr(widget, "image_list", [])
-
-            if not image_list:
-                dir_path = Path(image_path).parent
-                valid_extensions = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
-                all_images = [
-                    str(file_path)
-                    for file_path in dir_path.iterdir()
-                    if file_path.is_file()
-                    and file_path.suffix.lower() in valid_extensions
-                ]
-
-                try:
-                    all_images.sort(
-                        key=lambda p: int(
-                            "".join(filter(str.isdigit, Path(p).name))
-                        )
-                    )
-                except ValueError:
-                    all_images.sort()
-
-                image_list = all_images
-
+            image_list = self._prompt_images(image_path)
             current_index = 0
             try:
                 current_index = image_list.index(image_path)
@@ -438,32 +454,7 @@ class RemoteServer(Model):
             return AutoLabelingResult([], replace=False)
 
         try:
-            image_list = []
-            widget = getattr(self, "_widget", None)
-            if widget:
-                image_list = getattr(widget, "image_list", [])
-
-            if not image_list:
-                dir_path = Path(image_path).parent
-                valid_extensions = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
-                all_images = [
-                    str(file_path)
-                    for file_path in dir_path.iterdir()
-                    if file_path.is_file()
-                    and file_path.suffix.lower() in valid_extensions
-                ]
-
-                try:
-                    all_images.sort(
-                        key=lambda p: int(
-                            "".join(filter(str.isdigit, Path(p).name))
-                        )
-                    )
-                except ValueError:
-                    all_images.sort()
-
-                image_list = all_images
-
+            image_list = self._prompt_images(image_path)
             current_index = 0
             try:
                 current_index = image_list.index(image_path)
@@ -624,12 +615,12 @@ class RemoteServer(Model):
             return AutoLabelingResult([], replace=False)
 
         widget = getattr(self, "_widget", None)
-        image_list = getattr(widget, "image_list", []) if widget else []
         progress_dialog = (
             getattr(widget, "_progress_dialog", None) if widget else None
         )
 
         try:
+            image_list = self._propagation_images(widget)
             stream_url = f"{self.server_url}/v1/video/propagate/stream"
             logger.info(
                 f"Starting streaming propagation: session_id={self.video_session_id}"
