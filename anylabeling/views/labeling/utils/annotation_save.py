@@ -714,6 +714,14 @@ class AnnotationSaveController(QtCore.QObject):
         if diagnostics:
             diagnostics.milestone("annotation.save.requested", trace)
         payload = copy.deepcopy(widget.annotation_save_payload(filename))
+        validate = getattr(target["sink"], "validate_document", None)
+        if validate:
+            try:
+                validate(target["image_id"], {"shapes": payload["shapes"],
+                    "imageWidth": payload["image_width"], "imageHeight": payload["image_height"]})
+            except (ValueError, OSError) as exc:
+                self.report_request_failure(exc)
+                return False  # No pending intent: the current draft can be corrected immediately.
         size = _snapshot_size(payload)
         if self.queued_bytes + self.draft_bytes + size > self.MAX_BYTES:
             self._backpressure = self.has_work

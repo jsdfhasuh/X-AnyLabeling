@@ -427,7 +427,10 @@ def scale_boxes(
             boxes[..., 2] -= pad[0]  # x padding
             boxes[..., 3] -= pad[1]  # y padding
     boxes[..., :4] /= gain
-    clip_boxes(boxes, img0_shape)
+    # Width and height are lengths, not corner positions. Clipping them
+    # cuts a rotated long edge on portrait/landscape images.
+    if not xywh:
+        clip_boxes(boxes, img0_shape)
     return boxes
 
 

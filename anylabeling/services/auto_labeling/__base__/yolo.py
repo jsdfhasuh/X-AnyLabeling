@@ -232,6 +232,8 @@ class YOLO(Model):
             "yolov8_obb_track",
             "yolo11_obb",
             "yolo11_obb_track",
+            "yolo12_obb",
+            "yolo26_obb",
         ]:
             self.task = "obb"
         elif self.model_type in [
@@ -356,8 +358,24 @@ class YOLO(Model):
                 max_det=self.max_det,
                 nc=self.nc,
             )
+        elif self.model_type == "yolo26_obb":
+            # End-to-end OBB exports return decoded rows: xywh, score, id, radians.
+            raw = np.asarray(preds[0])
+            if raw.ndim != 3 or raw.shape[0] != 1 or raw.shape[-1] != 7:
+                raise ValueError(f"不支持的 YOLO26 OBB 输出布局：{raw.shape}")
+            rows = raw[0]
+            rows = rows[rows[:, 4] >= self.conf_thres]
+            if not np.all(np.isfinite(rows)) or not np.all(
+                (rows[:, 5] == np.floor(rows[:, 5]))
+                & (rows[:, 5] >= 0) & (rows[:, 5] < self.nc)
+            ):
+                raise ValueError("YOLO26 OBB 输出包含非法坐标或类别编号")
+            if self.filter_classes:
+                rows = rows[np.isin(rows[:, 5], self.filter_classes)]
+            p = [rows[:self.max_det].copy()]
         elif self.model_type in [
             "yolov8",
+            "yolo12_obb",
             "yolov8_seg",
             "yolov8_obb",
             "yolo11_obb",
@@ -379,6 +397,10 @@ class YOLO(Model):
             "yolo11_pose_track",
             "yolo12",
         ]:
+            if self.task == "obb" and (
+                preds[0].ndim != 3 or preds[0].shape[1] != self.nc + 5
+            ):
+                raise ValueError(f"不支持的 OBB 通道布局：{preds[0].shape}")
             p = non_max_suppression_v8(
                 preds[0],
                 task=self.task,
@@ -459,6 +481,8 @@ class YOLO(Model):
         try:
             image = qt_img_to_rgb_cv_img(image, image_path)
         except Exception as e:  # noqa
+            if self.task in {"det", "obb"}:
+                raise ValueError(f"图片解码失败，未执行推理：{e}") from e
             logger.warning("Could not inference model")
             logger.warning(e)
             return []

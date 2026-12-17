@@ -30,12 +30,13 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class Phase8CapabilityMatrixTests(unittest.TestCase):
-    def test_detect_and_pose_are_the_only_verified_sequence_families(self):
+    def test_only_verified_detect_pose_and_obb_heads_route_to_unified_sequence(self):
         cases = {
             "yolov5": "YOLO_DETECT",
             "yolov8": "YOLO_DETECT",
             "yolo11": "YOLO_DETECT",
             "yolo26": "YOLO_DETECT",
+            **{kind: "OBB" for kind in ("yolov8_obb","yolo11_obb","yolo12_obb","yolo26_obb")},
             "yolov8_pose": "YOLO_POSE",
             "yolo11_pose": "YOLO_POSE",
         }
@@ -62,7 +63,7 @@ class Phase8CapabilityMatrixTests(unittest.TestCase):
                 "SEGMENTATION",
                 "capability_not_validated",
             ),
-            "yolo11_obb": ("OBB", "capability_not_validated"),
+            "unverified_obb": ("OBB", "capability_not_validated"),
             "yolov8_det_track": (
                 "TRACKER",
                 "stateful_across_images",
@@ -115,7 +116,7 @@ class Phase8CapabilityMatrixTests(unittest.TestCase):
     def test_legacy_route_says_no_audit_queue_and_creates_no_run(self):
         for model_type in (
             "yolov8_seg",
-            "yolo11_obb",
+            "unverified_obb",
             "yolov8_det_track",
             "segment_anything_2_video",
             "segment_anything",

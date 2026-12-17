@@ -15,7 +15,9 @@ def qt_img_to_rgb_cv_img(qt_img, img_path=None):
     """
     Convert 8bit/16bit RGB image or 8bit/16bit Gray image to 8bit RGB image
     """
-    if isinstance(img_path, ImageInputSnapshotPath):
+    if isinstance(img_path, ImageInputSnapshotPath) or (
+        not img_path and qt_img.format() == QImage.Format_RGB888
+    ):
         rgb_image = qt_img.convertToFormat(QImage.Format_RGB888)
         buffer = rgb_image.bits()
         buffer.setsize(rgb_image.byteCount())

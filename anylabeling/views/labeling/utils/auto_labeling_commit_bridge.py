@@ -303,6 +303,9 @@ class AnnotationCommitBridgeV1:
             raise AnnotationCommitBridgeError(
                 "manual_commit_pre_digest_conflict"
             )
+        validate = getattr(target["sink"], "validate_document", None)
+        if validate:
+            validate(target["image_id"], document)
         intended_document = canonical_document_digest_v1(document)
         intended_semantic = semantic_annotation_digest_v1(document)
         event = build_annotation_commit_event_v2(
