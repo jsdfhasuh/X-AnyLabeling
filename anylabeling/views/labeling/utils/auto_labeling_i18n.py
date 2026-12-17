@@ -12,6 +12,13 @@ REVIEW_TRANSLATION_CONTEXT_V1 = "AutoLabelingReview"
 REVIEW_TEXT_V1 = MappingProxyType(
     {
         "title": "Check labels",
+        "queue_title": "Images to check",
+        "source_scope": "Earlier labels",
+        "session_scope": "Current session",
+        "return_to_labels": "Return to labeling",
+        "skip": "Skip",
+        "save_as_approved": "Save and confirm",
+        "wait_for_edit": "Finish the current edit or operation before checking labels.",
         "entry": "Check labels ({count})",
         "empty": "No labels awaiting confirmation.",
         "previous": "Previous image",

@@ -1,5 +1,6 @@
 import copy
 import os
+import tempfile
 import threading
 import time
 import unittest
@@ -8,7 +9,7 @@ from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt5 import QtCore, QtTest, QtWidgets
+from PyQt5 import QtCore, QtGui, QtTest, QtWidgets
 
 from anylabeling.views.labeling.label_widget import LabelingWidget
 from anylabeling.views.labeling.widgets.auto_labeling_audit_dialog import (
@@ -180,6 +181,153 @@ class AutoLabelingAuditDialogTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.qt_app = _app()
+
+    def _inline_session(self, items):
+        widget = _widget(items)
+        widget.create_auto_labeling_audit_panel = lambda: (
+            AutoLabelingAuditPanel(inline_review=True)
+        )
+        widget.return_from_inline_review = mock.Mock()
+        session = StagedAuditUiSession(widget, _AuditClient(items))
+        widget._auto_labeling_audit_session = session
+        session.dialog.resize(300, 580)
+        self.addCleanup(widget.close)
+        self.addCleanup(_finish_session, session)
+        self.assertTrue(session.begin())
+        self.assertTrue(_wait_until(session.is_idle))
+        return session
+
+    def test_inline_checklist_selects_by_id_and_cycles_skipped_images(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        items = [
+            dict(_item("a", 0), audit_scope="SOURCE", filename="same.png"),
+            dict(_item("b", 1), audit_scope="STAGED", filename="same.png"),
+        ]
+        for item in items:
+            path = os.path.join(folder.name, item["image_id"] + ".png")
+            image = QtGui.QImage(150, 100, QtGui.QImage.Format_RGB32)
+            image.fill(QtCore.Qt.darkGray)
+            self.assertTrue(image.save(path))
+            item["canonical_image_path"] = path
+        session = self._inline_session(items)
+        view = session.dialog
+        queue = view.queue
+        model = queue.model()
+        self.assertEqual(model.rowCount(), 2)
+        self.assertTrue(view.next_button.isEnabled())
+        self.assertTrue(view.defer_button.isEnabled())
+        self.assertFalse(view.previous_button.isEnabled())
+        self.assertIn("Earlier labels", model.index(0).data())
+        self.assertIn("Current session", model.index(1).data())
+        self.assertTrue(_wait_until(
+            lambda: model.index(1).data(QtCore.Qt.DecorationRole) is not None
+        ))
+        thumb = model.index(1).data(QtCore.Qt.DecorationRole)
+        self.assertFalse(thumb.isNull())
+        self.assertLessEqual(thumb.width(), 60)
+        # Returning from the pending list may start with a cleared canvas.
+        widget = session.widget
+        widget.canvas.setEnabled(False)
+        widget.actions.create_rectangle_mode.setEnabled(False)
+        load_file = widget.load_file
+
+        def load_from_cleared_canvas(path):
+            widget.canvas.setEnabled(True)
+            widget.actions.create_rectangle_mode.setEnabled(True)
+            return load_file(path)
+
+        widget.load_file = load_from_cleared_canvas
+        QtTest.QTest.mouseClick(
+            queue.viewport(), QtCore.Qt.LeftButton,
+            pos=queue.visualRect(model.index(1)).center(),
+        )
+        self.assertTrue(_wait_until(session.is_idle))
+        self.assertEqual(session.current_image_id, "b")
+        self.assertEqual(session.widget.loaded[-1], items[1]["canonical_image_path"])
+        self.assertTrue(session.widget.canvas.isEnabled())
+        self.assertTrue(widget.actions.create_rectangle_mode.isEnabled())
+        view.defer_button.click()
+        self.assertTrue(_wait_until(session.is_idle))
+        self.assertEqual(session.current_image_id, "a")
+        self.assertFalse(session.client.calls)
+        view.approve_button.click()
+        self.assertTrue(_wait_until(session.is_idle))
+        self.assertEqual(model.rowCount(), 1)
+        self.assertEqual(session.current_image_id, "b")
+        view.needs_fix_button.click()
+        self.assertTrue(_wait_until(session.is_idle))
+        self.assertIn("Changes needed", model.index(0).data())
+        view.approve_button.click()
+        self.assertTrue(_wait_until(session.is_idle))
+        self.assertEqual(model.rowCount(), 0)
+        self.assertEqual(session._summary["pending_review"], 0)
+        self.assertTrue(session._round_complete)
+        view.finish_button.click()
+        self.assertTrue(_wait_until(lambda: session.worker_thread is None))
+        session.widget.return_from_inline_review.assert_called_once_with()
+
+    def test_inline_dirty_cancel_failure_and_save_confirm_keep_identity(self):
+        items = [dict(_item("a", 0), audit_scope="SOURCE"), _item("b", 1)]
+        session = self._inline_session(items)
+        queue = session.queue
+        widget = session.widget
+        widget.dirty = True
+        widget.annotation_changed.emit()
+        self.assertFalse(session.dialog.needs_fix_button.isEnabled())
+        self.assertFalse(session.dialog.batch_button.isEnabled())
+        session._ask_unsaved_changes = lambda: QtWidgets.QMessageBox.Cancel
+        queue.setCurrentIndex(queue.model().index(1))
+        self.assertEqual(queue.currentIndex().row(), 0)
+        self.assertFalse(session.finish())
+        widget.save_file.assert_not_called()
+        session._ask_unsaved_changes = lambda: QtWidgets.QMessageBox.Save
+        widget.save_file.return_value = False
+        queue.setCurrentIndex(queue.model().index(1))
+        self.assertEqual(queue.currentIndex().row(), 0)
+        self.assertTrue(widget.dirty)
+        self.assertFalse(session.dialog.error_label.isHidden())
+        self.assertFalse(session.client.calls)
+
+        def save():
+            widget.dirty = False
+            widget.label_file = SimpleNamespace(semantic_digest="manual")
+            session.client.items["a"].update(
+                item_revision=4, audit_scope="STAGED",
+                review_semantic_digest="manual", review_status="approved",
+            )
+            return True
+
+        widget.save_file.side_effect = save
+        session.dialog.approve_button.click()
+        self.assertTrue(_wait_until(session.is_idle))
+        self.assertEqual(session.client.calls[-1], ("approve", "a", 4))
+        self.assertEqual(session.current_image_id, "b")
+        self.assertEqual(queue.model().rowCount(), 1)
+        session.request_safe_shutdown("window_close")
+        self.assertTrue(_wait_until(lambda: session.worker_thread is None))
+        widget.return_from_inline_review.assert_not_called()
+
+    def test_inline_does_not_approve_new_revision_with_identical_content(self):
+        item = dict(
+            _item("a", 0), audit_scope="SOURCE",
+            review_image_digest="image", review_semantic_digest="label",
+        )
+        session = self._inline_session([item])
+        session.client.items["a"]["item_revision"] += 1
+        self.assertTrue(session.confirm_and_next())
+        self.assertTrue(_wait_until(session.is_idle))
+        self.assertFalse(session.dialog.error_label.isHidden())
+        session._choose_batch = lambda items: items
+        self.assertTrue(session.confirm_batch())
+        self.assertTrue(_wait_until(session.is_idle))
+        self.assertNotIn("approve", [call[0] for call in session.client.calls])
+        self.assertEqual(session.queue.model().rowCount(), 1)
+        self.assertTrue(session.reload_current())
+        self.assertTrue(_wait_until(session.is_idle))
+        self.assertTrue(session.confirm_and_next())
+        self.assertTrue(_wait_until(session.is_idle))
+        self.assertEqual(session.client.calls[-1], ("approve", "a", 1))
 
     def test_unreadable_first_item_keeps_queue_and_can_be_skipped(self):
         for failure in ("integrity", "load", "read"):

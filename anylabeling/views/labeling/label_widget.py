@@ -158,6 +158,8 @@ class LabelingWidget(LabelDialog):
         self.project_image_deletion = None
         self._project_embedded = False
         self._delete_review_resume = None
+        self._labeling_position = None
+        self._waiting_for_review = False
 
         # see configs/anylabeling_config.yaml for valid configuration
         if config is None:
@@ -2240,6 +2242,8 @@ class LabelingWidget(LabelDialog):
         self.right_sidebar_tabs.currentChanged.connect(
             self._right_sidebar_tab_changed
         )
+        self.annotation_load_controller.idle.connect(self._resume_review_entry)
+        self.annotation_save_controller.finished.connect(self._resume_review_entry)
         right_sidebar_layout.addWidget(self.right_sidebar_tabs)
         self._refresh_pending_review_controls()
 
@@ -2642,7 +2646,9 @@ class LabelingWidget(LabelDialog):
         # Even if we autosave the file, we keep the ability to undo
         self.actions.undo.setEnabled(self.canvas.is_shape_restorable)
 
-        if self._config["auto_save"]:
+        # A saved manual revision is approved. During review only the user's
+        # explicit confirmation should commit a dragged or resized shape.
+        if self._config["auto_save"] and not LabelingWidget._editing_review(self):
             label_file = osp.splitext(self.image_path)[0] + ".json"
             if self.output_dir:
                 label_file_without_path = osp.basename(label_file)
@@ -3894,6 +3900,9 @@ class LabelingWidget(LabelDialog):
     def save_attributes(self, _shapes):
         if not self.annotation_edit_allowed:
             return False
+        if self._editing_review():
+            self.set_dirty()
+            return True
         if self.annotation_save_controller.available():
             self.set_dirty()
             if self._config["auto_save"]:
@@ -5486,6 +5495,8 @@ class LabelingWidget(LabelDialog):
         ) and self.project_image_deletion is None:
             from .utils.project_image_deletion import ProjectImageDeletion
 
+            # The startup help mode otherwise consumes the first tab click.
+            QWhatsThis.leaveWhatsThisMode()
             self.project_image_deletion = ProjectImageDeletion(self)
 
     @property
@@ -5521,6 +5532,12 @@ class LabelingWidget(LabelDialog):
             return False
         from .widgets.auto_labeling_audit_dialog import StagedAuditUiSession
 
+        if getattr(self.auto_labeling_host_context, "inline_review", False):
+            if not resume and self.dirty and not self.may_continue():
+                return False
+            self._remember_labeling_position()
+            if self.project_image_deletion:
+                self.project_image_deletion.review_needs_refresh = False
         session = StagedAuditUiSession(self, client)
         self._auto_labeling_audit_session = session
         started = session.begin(resume=resume) if resume else session.begin()
@@ -5530,14 +5547,33 @@ class LabelingWidget(LabelDialog):
         return False
 
     def open_auto_labeling_review(self):
-        """Open current Session review or request a historical review Session."""
+        """Open the combined list without closing the active project."""
+        context = self.auto_labeling_host_context
+        if getattr(context, "inline_review", False):
+            if self._auto_labeling_audit_session is not None:
+                self.right_sidebar_tabs.setCurrentWidget(self.audit_sidebar_page)
+                return True
+            if self.annotation_save_pending or self.annotation_load_controller.pending:
+                self._waiting_for_review = True
+                return False
+            if (
+                not context.images_ready or self.annotation_save_blocked
+                or self.canvas.current is not None
+                or self.auto_labeling_commit_blocked
+                or self.auto_labeling_widget._fast_run_session
+                or getattr(self, "_sequence_presentation_session", None)
+                or (self.project_image_deletion and not self.project_image_deletion._idle())
+            ):
+                self.status(review_text_v1("wait_for_edit", self._config))
+                return False
+            return self.start_auto_labeling_review(context.audit_client)
+
         if getattr(self, "annotation_save_blocked", False):
             return False
 
         if self._auto_labeling_audit_session is not None:
             self.right_sidebar_tabs.setCurrentWidget(self.audit_sidebar_page)
             return True
-        context = self.auto_labeling_host_context
         if self._session_pending_review_count > 0:
             client = (
                 getattr(context, "audit_client", None) if context else None
@@ -5556,7 +5592,8 @@ class LabelingWidget(LabelDialog):
         from .widgets.auto_labeling_audit_dialog import AutoLabelingAuditPanel
 
         return AutoLabelingAuditPanel(
-            self.audit_sidebar_page, config=self._config
+            self.audit_sidebar_page, config=self._config,
+            inline_review=getattr(self.auto_labeling_host_context, "inline_review", False),
         )
 
     def show_auto_labeling_audit_panel(self, panel):
@@ -5567,7 +5604,8 @@ class LabelingWidget(LabelDialog):
                 self.audit_sidebar_layout.setStretch(index, 0)
         self.audit_sidebar_layout.insertWidget(0, panel, 1)
         panel.show()
-        self.right_sidebar_tabs.setCurrentWidget(self.audit_sidebar_page)
+        with QtCore.QSignalBlocker(self.right_sidebar_tabs):
+            self.right_sidebar_tabs.setCurrentWidget(self.audit_sidebar_page)
 
     def remove_auto_labeling_audit_panel(self, panel):
         self.audit_sidebar_layout.removeWidget(panel)
@@ -5599,6 +5637,10 @@ class LabelingWidget(LabelDialog):
         )
         config = getattr(self, "_config", None)
         text = review_text_v1("entry", config, count=total)
+        if hasattr(self, "audit_empty_label"):
+            self.audit_empty_label.setText(
+                "" if total else review_text_v1("empty", config)
+            )
         if hasattr(self, "audit_open_button"):
             self.audit_open_button.setText(text)
             self.audit_open_button.setEnabled(total > 0)
@@ -5617,6 +5659,77 @@ class LabelingWidget(LabelDialog):
 
     def _right_sidebar_tab_changed(self, _index):
         self.update_thumbnail_display()
+        if not getattr(self.auto_labeling_host_context, "inline_review", False):
+            return
+        self._waiting_for_review = False
+        tabs = self.right_sidebar_tabs
+        page = tabs.currentWidget()
+        audit = self._auto_labeling_audit_session
+        deletion = self.project_image_deletion
+        if page is self.audit_sidebar_page:
+            if audit and deletion and (deletion.readonly or deletion.review_needs_refresh):
+                if audit.deletion_idle():
+                    deletion.review_needs_refresh = False
+                    audit.refresh_after_deletion(audit.current_image_id)
+            elif not audit and self.audit_open_button.isEnabled():
+                self.open_auto_labeling_review()
+        elif page is self.labels_sidebar_page:
+            if audit:
+                if not audit.is_idle() or not audit.finish():
+                    with QtCore.QSignalBlocker(tabs):
+                        tabs.setCurrentWidget(self.audit_sidebar_page)
+            elif self._labeling_position:
+                self.return_from_inline_review()
+        elif deletion and page is deletion.page:
+            self._remember_labeling_position()
+
+    def _editing_review(self):
+        return getattr(self, "auto_labeling_audit_active", False) and getattr(
+            self.auto_labeling_host_context, "inline_review", False
+        )
+
+    def _resume_review_entry(self, success=True):
+        if self._waiting_for_review:
+            self._waiting_for_review = False
+            if success:
+                self.open_auto_labeling_review()
+
+    def _remember_labeling_position(self):
+        if self._labeling_position is None:
+            self._labeling_position = (
+                self.filename, self.zoom_mode, self.zoom_widget.value(),
+                {key: bar.value() for key, bar in self.scroll_bars.items()},
+            )
+
+    def return_from_inline_review(self):
+        position, self._labeling_position = self._labeling_position, None
+        tabs = self.right_sidebar_tabs
+        tabs.setCurrentWidget(self.labels_sidebar_page)
+        if not position:
+            return
+        filename, mode, zoom, offsets = position
+        deletion = self.project_image_deletion
+        if self.dirty or self.canvas.current is not None:
+            # A restored picture can be edited before leaving the pending tab.
+            return
+        self.annotation_load_controller.invalidate()
+        if not filename or (deletion and deletion.image_id(filename) in deletion.pending):
+            if deletion:
+                deletion.navigate(1, wrap=True)
+            return
+        # Never inherit the review image's shapes when returning to an
+        # unlabeled image, even with "Keep previous annotation" enabled.
+        keep = self._config["keep_prev"]
+        try:
+            self._config["keep_prev"] = False
+            if not self.load_file(filename):
+                return
+        finally:
+            self._config["keep_prev"] = keep
+        self.set_zoom(zoom)
+        self.zoom_mode = mode
+        for orientation, value in offsets.items():
+            self.set_scroll(orientation, value)
 
     def set_auto_labeling_images_ready(self, ready):
         if self.auto_labeling_host_context is not None:
@@ -6053,6 +6166,8 @@ class LabelingWidget(LabelDialog):
 
     def request_save_file(self, _value=False):
         """UI entry: False while pending, never report enqueue as a save."""
+        if self._editing_review():
+            return self._auto_labeling_audit_session.save_approve_and_next()
         return self.save_file(background=self.annotation_save_controller.available())
 
     def save_file(self, _value=False, *, background=False):
@@ -6275,7 +6390,11 @@ class LabelingWidget(LabelDialog):
             logger.info(f"Label file is removed: {label_file}")
 
             item = self.file_list_widget.currentItem()
-            item.setCheckState(Qt.Unchecked)
+            if item is not None and (
+                not LabelingWidget._editing_review(self)
+                or item.text() == self.filename
+            ):
+                item.setCheckState(Qt.Unchecked)
 
             filename = self.filename
             self.reset_state()

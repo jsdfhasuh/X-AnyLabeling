@@ -293,11 +293,13 @@ class EmptyAnnotationController(QtCore.QObject):
 
     def eventFilter(self, watched, event):
         kind = event.type()
+        # Qt can deliver child teardown events while Python is collecting
+        # this controller. Only inspect the action for actual shortcuts.
         if (kind == QtCore.QEvent.WindowActivate
                 and watched is self.widget.window()):
             self.invalidate_status()
             self.schedule_status_refresh()
-        if watched is self.action and kind == QtCore.QEvent.Shortcut:
+        if kind == QtCore.QEvent.Shortcut and watched is self.action:
             if (
                 self._text_input_active()
                 or QtWidgets.QApplication.activeModalWidget() is not None
@@ -351,6 +353,10 @@ class EmptyAnnotationController(QtCore.QObject):
         return (
             self._status_suspended
             or self._status_defer_depth
+            or (
+                getattr(self.widget, "auto_labeling_audit_active", False)
+                and getattr(self.widget.auto_labeling_host_context, "inline_review", False)
+            )
             or getattr(
                 self.widget,
                 "annotation_save_blocked",
@@ -505,6 +511,8 @@ class EmptyAnnotationController(QtCore.QObject):
         ):
             return
         self.set_row_status(image_path, snapshot["status"])
+        if getattr(context, "inline_review", False):
+            self.widget.refresh_auto_labeling_pending_review_counts()
         record = self._record()
         if (
             record is not None

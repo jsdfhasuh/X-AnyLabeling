@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 
@@ -36,6 +37,15 @@ def _widget():
 
 
 class AutoLabelingLayoutTests(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.addCleanup(
+            anylabeling_config.set_work_directory,
+            anylabeling_config.get_work_directory(),
+        )
+        anylabeling_config.set_work_directory(directory.name)
+
     def test_auto_labeling_widget_is_above_canvas_in_central_layout(self):
         _app_instance, main_window, widget = _widget()
         try:
@@ -69,7 +79,8 @@ class AutoLabelingLayoutTests(unittest.TestCase):
             ]
             self.assertEqual(widget.right_sidebar_tabs.count(), 2)
             self.assertIn("Labels", tab_texts)
-            self.assertTrue(any("Review" in text for text in tab_texts))
+            self.assertIn("Check labels (0)", tab_texts)
+            self.assertIsNone(widget.right_sidebar_tabs.cornerWidget())
             self.assertNotIn("Auto labeling", tab_texts)
             self.assertFalse(hasattr(widget, "auto_labeling_sidebar_page"))
         finally:

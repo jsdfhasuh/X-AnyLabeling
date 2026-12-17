@@ -2,8 +2,9 @@
 
 import hashlib
 import threading
+from collections import OrderedDict
 
-from PyQt5 import QtCore, QtWidgets
+from PyQt5 import QtCore, QtGui, QtWidgets
 
 from anylabeling.views.labeling.utils.auto_labeling_audit import (
     StagedAuditClientProtocolV1,
@@ -12,6 +13,18 @@ from anylabeling.views.labeling.utils.auto_labeling_audit import (
 from anylabeling.views.labeling.utils.auto_labeling_i18n import (
     review_text_v1,
 )
+
+
+_REVIEWABLE = {"pending", "needs_fix", "stale", "conflict"}
+_THUMBNAIL_SIZE = QtCore.QSize(60, 42)
+
+
+def _status_key(item):
+    return {
+        "pending": "pending", "approved": "approved",
+        "staged_approved": "approved", "needs_fix": "needs_fix_status",
+        "stale": "stale", "conflict": "conflict",
+    }.get(item["review_status"], "unknown")
 
 
 class AuditInteractionGuard:
@@ -136,12 +149,24 @@ class _StagedAuditOperationWorker(QtCore.QObject):
     completed = QtCore.pyqtSignal(int, object)
     failed = QtCore.pyqtSignal(int, object)
     batch_progress = QtCore.pyqtSignal(int, int, int)
+    thumbnail_ready = QtCore.pyqtSignal(str, QtGui.QImage)
 
     def __init__(self, client):
         super().__init__()
         self.client = client
         self._views = {}
         self._summary = None
+
+    @QtCore.pyqtSlot(str)
+    def read_thumbnail(self, path):
+        reader = QtGui.QImageReader(path)
+        reader.setAutoTransform(True)
+        size = reader.size()
+        if size.isValid():
+            reader.setScaledSize(
+                size.scaled(_THUMBNAIL_SIZE, QtCore.Qt.KeepAspectRatio)
+            )
+        self.thumbnail_ready.emit(path, reader.read())
 
     @QtCore.pyqtSlot(int, str, object)
     def execute(self, operation_id, kind, payload):
@@ -256,9 +281,7 @@ class _StagedAuditOperationWorker(QtCore.QObject):
         candidates = [
             item for item in items
             if item["image_id"] not in deferred
-            and item["review_status"] in {
-                "pending", "needs_fix", "stale", "conflict"
-            }
+            and item["review_status"] in _REVIEWABLE
         ]
         return next(
             (item for item in candidates if item["sequence"] > after),
@@ -294,6 +317,11 @@ class _StagedAuditOperationWorker(QtCore.QObject):
                 if (
                     refreshed["review_status"] != "pending"
                     or refreshed.get("audit_scope") != expected.get("audit_scope")
+                    or refreshed["item_revision"] != expected["item_revision"]
+                    or any(
+                        refreshed.get(key) != value
+                        for key, value in expected.get("observed", {}).items()
+                    )
                 ):
                     raise StagedAuditError("audit_batch_item_changed")
                 current = self.client.approve(
@@ -370,6 +398,84 @@ class _StagedAuditOperationWorker(QtCore.QObject):
             raise StagedAuditError(error)
 
 
+class _ReviewListModel(QtCore.QAbstractListModel):
+    """Show the worker's snapshot. Only request thumbnails as rows appear."""
+
+    thumbnail_requested = QtCore.pyqtSignal(str)
+
+    def __init__(self, view):
+        super().__init__(view)
+        self.view = view
+        self.rows = []
+        self._cache = OrderedDict()
+        self._loading = False
+
+    def rowCount(self, parent=QtCore.QModelIndex()):
+        return 0 if parent.isValid() else len(self.rows)
+
+    def data(self, index, role=QtCore.Qt.DisplayRole):
+        if not index.isValid():
+            return None
+        item = self.rows[index.row()]
+        if role == QtCore.Qt.UserRole:
+            return item["image_id"]
+        if role == QtCore.Qt.SizeHintRole:
+            height = 2 * self.view.fontMetrics().height() + 8
+            return QtCore.QSize(100, max(50, height))
+        if role in (QtCore.Qt.DisplayRole, QtCore.Qt.ToolTipRole):
+            scope = (
+                "source_scope" if item.get("audit_scope") == "SOURCE"
+                else "session_scope"
+            )
+            return (
+                item["filename"] + "\n" + self.view.text(_status_key(item))
+                + "  ·  " + self.view.text(scope)
+            )
+        if role == QtCore.Qt.DecorationRole:
+            path = item["canonical_image_path"]
+            if path in self._cache:
+                self._cache.move_to_end(path)
+                return self._cache[path]
+            # At most one read in flight, even during rapid scrolling. The
+            # next repaint queues the next visible image, not stale requests.
+            if not self._loading:
+                self._loading = True
+                self.thumbnail_requested.emit(path)
+        return None
+
+    @QtCore.pyqtSlot(str, QtGui.QImage)
+    def thumbnail_ready(self, path, image):
+        self._loading = False
+        self._cache[path] = QtGui.QPixmap.fromImage(image)
+        if len(self._cache) > 64:
+            self._cache.popitem(last=False)
+        self.view.queue.viewport().update()
+
+    def update_rows(self, items, current):
+        rows = [item for item in items if item["review_status"] in _REVIEWABLE]
+        if rows != self.rows:
+            self.beginResetModel()
+            self.rows = rows
+            self.endResetModel()
+        self.select(current)
+
+    def select(self, current):
+        row = next(
+            (i for i, item in enumerate(self.rows) if item["image_id"] == current),
+            -1,
+        )
+        with QtCore.QSignalBlocker(self.view.queue.selectionModel()):
+            self.view.queue.setCurrentIndex(self.index(row))
+        if row >= 0:
+            self.view.queue.scrollTo(self.index(row))
+        self.view.queue.viewport().update()
+        if not self.view._busy:
+            self.view.set_busy(False)
+        self.view.set_position(row + 1, len(self.rows))
+        self.view.position_label.setVisible(row >= 0)
+        self.view.queue.setVisible(bool(self.rows))
+
+
 class _FilenameLabel(QtWidgets.QLabel):
     def set_filename(self, filename):
         self._filename = filename
@@ -387,18 +493,37 @@ class _FilenameLabel(QtWidgets.QLabel):
         self._elide()
 
 
-def _build_audit_controls(view):
+def _build_audit_controls(view, *, inline_review=False):
     view._busy = False
     view._complete = False
     view._has_item = False
+    view._dirty = False
     layout = QtWidgets.QVBoxLayout(view)
     layout.setContentsMargins(8, 8, 8, 8)
-    layout.setSpacing(10)
-    title = QtWidgets.QLabel(view.text("title"))
+    layout.setSpacing(6 if inline_review else 10)
+    title = QtWidgets.QLabel(view.text("queue_title" if inline_review else "title"))
     font = title.font()
     font.setBold(True)
     title.setFont(font)
-    layout.addWidget(title)
+    view.position_label = QtWidgets.QLabel()
+    view.queue = None
+    if inline_review:
+        header = QtWidgets.QHBoxLayout()
+        header.addWidget(title)
+        header.addStretch(1)
+        header.addWidget(view.position_label)
+        layout.addLayout(header)
+        view.queue = QtWidgets.QListView()
+        view.queue.setAccessibleName(title.text())
+        view.queue.setModel(_ReviewListModel(view))
+        view.queue.setIconSize(_THUMBNAIL_SIZE)
+        view.queue.setUniformItemSizes(True)
+        view.queue.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+        view.queue.setTextElideMode(QtCore.Qt.ElideMiddle)
+        view.queue.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        layout.addWidget(view.queue, 3)
+    else:
+        layout.addWidget(title)
 
     scroll = QtWidgets.QScrollArea()
     scroll.setWidgetResizable(True)
@@ -407,8 +532,9 @@ def _build_audit_controls(view):
     body = QtWidgets.QWidget()
     content = QtWidgets.QVBoxLayout(body)
     content.setContentsMargins(0, 0, 4, 0)
-    content.setSpacing(10)
-    view.position_label = QtWidgets.QLabel()
+    content.setSpacing(6 if inline_review else 10)
+    if inline_review:
+        scroll.setMinimumHeight(132)
     view.identity_label = _FilenameLabel()
     view.identity_label.setMinimumWidth(0)
     view.identity_label.setSizePolicy(
@@ -427,6 +553,8 @@ def _build_audit_controls(view):
         view.detail_label, view.counts_label, view.summary_detail_label,
         view.activity_label, view.error_label, view.batch_result_label,
     ):
+        if inline_review and label is view.position_label:
+            continue
         label.setTextFormat(QtCore.Qt.PlainText)
         if label is not view.identity_label:
             label.setWordWrap(True)
@@ -498,9 +626,12 @@ def _build_audit_controls(view):
         setattr(view, name, button)
         navigation.addWidget(button)
     navigation.addStretch(1)
-    view.defer_button = QtWidgets.QPushButton(view.text("defer"))
+    view.defer_button = QtWidgets.QPushButton(
+        view.text("skip" if inline_review else "defer")
+    )
     view.defer_button.clicked.connect(view.defer_requested)
-    navigation.addWidget(view.defer_button)
+    if not inline_review:
+        navigation.addWidget(view.defer_button)
     layout.addLayout(navigation)
 
     view.approve_button = QtWidgets.QPushButton(view.text("confirm"))
@@ -521,12 +652,21 @@ def _build_audit_controls(view):
         QtWidgets.QStyle.SP_DialogApplyButton
     ))
     view.batch_button.clicked.connect(view.batch_requested)
-    layout.addWidget(view.batch_button)
     view.needs_fix_button = QtWidgets.QPushButton(view.text("needs_fix"))
     view.needs_fix_button.clicked.connect(view.needs_fix_requested)
-    view.finish_button = QtWidgets.QPushButton(view.text("finish"))
+    view.finish_button = QtWidgets.QPushButton(
+        view.text("return_to_labels" if inline_review else "finish")
+    )
     view.finish_button.clicked.connect(view.finish_requested)
-    layout.addWidget(view.needs_fix_button)
+    if inline_review:
+        navigation.addWidget(view.batch_button)
+        actions = QtWidgets.QHBoxLayout()
+        actions.addWidget(view.needs_fix_button)
+        actions.addWidget(view.defer_button)
+        layout.addLayout(actions)
+    else:
+        layout.addWidget(view.batch_button)
+        layout.addWidget(view.needs_fix_button)
     layout.addWidget(view.finish_button)
     view.set_busy(False)
 
@@ -547,8 +687,21 @@ class _AuditView:
         if not getattr(self, "_can_decide", True):
             self.approve_button.setEnabled(False)
             self.needs_fix_button.setEnabled(False)
+        if self.queue is not None:
+            self.queue.setEnabled(not busy and not finishing)
+            for button in (
+                self.previous_button, self.next_button, self.needs_fix_button,
+                self.approve_button, self.defer_button, self.batch_button,
+            ):
+                button.setVisible(not self._complete)
+            if self._dirty:
+                self.needs_fix_button.setEnabled(False)
+            if self.queue.model().rowCount() < 2:
+                self.next_button.setEnabled(False)
+                self.defer_button.setEnabled(False)
         self.batch_button.setEnabled(
             not busy and not finishing and self._has_item and not self._complete
+            and (self.queue is None or not self._dirty)
         )
         self.cancel_batch_button.setVisible(busy and stage == "batch_approve")
         self.cancel_batch_button.setEnabled(not finishing)
@@ -566,6 +719,7 @@ class _AuditView:
     def set_item(self, item, dirty, *, clear_error=True, can_decide=True):
         self._has_item = True
         self._can_decide = can_decide
+        self._dirty = dirty
         self._complete = False
         for control in (
             self.identity_label, self.status_label, self.detail_label,
@@ -573,12 +727,8 @@ class _AuditView:
         ):
             control.show()
         self.identity_label.set_filename(item["filename"])
-        state = {
-            "pending": "pending", "approved": "approved",
-            "staged_approved": "approved", "needs_fix": "needs_fix_status",
-            "stale": "stale", "conflict": "conflict",
-        }.get(item["review_status"], "unknown")
-        self.status_label.setText(self.text(state))
+        self.status_label.setText(self.text(_status_key(item)))
+        self.status_label.setVisible(self.queue is None)
         saved = (
             "source_saved"
             if item.get("source_commit_status") == "committed"
@@ -592,8 +742,9 @@ class _AuditView:
             else self.text("no_targets") if count == 0
             else self.text("targets", count=count)
         )
+        separator = "  ·  " if self.queue is not None else "\n"
         self.detail_label.setText(
-            self.text("dirty" if dirty else saved) + "\n" + objects
+            self.text("dirty" if dirty else saved) + separator + objects
         )
         self.approve_button.setText(
             self.text("save_confirm" if dirty else "confirm")
@@ -621,7 +772,7 @@ class _AuditView:
 
     def set_summary(self, summary):
         self.counts_label.show()
-        self.summary_detail_label.show()
+        self.summary_detail_label.setVisible(self.queue is None)
         pending = sum(summary.get(k, 0) for k in (
             "pending", "needs_fix", "stale"
         ))
@@ -638,6 +789,8 @@ class _AuditView:
 
     def set_complete(self, summary):
         self._complete = True
+        if self.queue is not None:
+            self.identity_label.hide()
         self.status_label.show()
         self.detail_label.show()
         self.status_label.setText(self.text("complete"))
@@ -717,12 +870,12 @@ class AutoLabelingAuditPanel(_AuditView, QtWidgets.QWidget):
     recover_requested = QtCore.pyqtSignal()
     finish_requested = QtCore.pyqtSignal()
 
-    def __init__(self, parent=None, config=None):
+    def __init__(self, parent=None, config=None, *, inline_review=False):
         super().__init__(parent)
         self._review_config = config or getattr(parent, "_config", {})
         self._allow_close = False
         self.setMinimumWidth(280)
-        _build_audit_controls(self)
+        _build_audit_controls(self, inline_review=inline_review)
 
 
 class BatchConfirmationDialog(QtWidgets.QDialog):
@@ -815,6 +968,7 @@ class StagedAuditUiSession(QtCore.QObject):
             self.dialog = panel_factory()
         else:
             self.dialog = self.dialog_class(widget)
+        self.queue = self.dialog.queue
         self.guard = AuditInteractionGuard(widget)
         self.deletion = getattr(widget, "project_image_deletion", None)
         self.items = []
@@ -836,6 +990,10 @@ class StagedAuditUiSession(QtCore.QObject):
         self._connect()
 
     def _connect(self):
+        if self.queue is not None:
+            self.queue.selectionModel().currentChanged.connect(
+                self._select_row
+            )
         self.dialog.approve_requested.connect(self.confirm_and_next)
         self.dialog.batch_requested.connect(self.confirm_batch)
         self.dialog.batch_stop_requested.connect(self.stop_batch)
@@ -853,6 +1011,19 @@ class StagedAuditUiSession(QtCore.QObject):
         changed = getattr(self.widget, "annotation_changed", None)
         if changed is not None:
             changed.connect(self._refresh_dirty_display)
+
+    def _select_row(self, index, previous):
+        if not index.isValid() or not self._can_act():
+            return
+        image_id = index.data(QtCore.Qt.UserRole)
+        if image_id == self.current_image_id:
+            return
+        try:
+            if self._start_load(image_id):
+                return
+        except Exception as exc:
+            self._warn(exc)
+        self.queue.model().select(self.current_image_id)
 
     def _refresh_dirty_display(self):
         if self._closed or self._finish_requested or not self.is_idle():
@@ -879,7 +1050,14 @@ class StagedAuditUiSession(QtCore.QObject):
                 self._displayed_observation = observation
         if not self._start_worker():
             return False
+        # Preview locks are nested inside the audit guard. Capture the
+        # editable state even when entering directly from a pending preview.
+        preview = self.deletion and self.deletion.readonly
+        if preview:
+            self.deletion.release_controls()
         self.guard.activate()
+        if preview:
+            self.deletion.displayed()
         panel_presenter = getattr(
             self.widget,
             "show_auto_labeling_audit_panel",
@@ -920,9 +1098,9 @@ class StagedAuditUiSession(QtCore.QObject):
         """Refresh the same audit, without writing a decision or a defer."""
         current = self._cached_item(self.current_image_id)
         self.dialog.setEnabled(True)
-        self.widget.right_sidebar_tabs.setCurrentWidget(
-            self.widget.audit_sidebar_page
-        )
+        tabs = self.widget.right_sidebar_tabs
+        with QtCore.QSignalBlocker(tabs):
+            tabs.setCurrentWidget(self.widget.audit_sidebar_page)
         if self.deletion.readonly:
             self._item_presented = False
             self.deletion.release_controls()
@@ -951,6 +1129,10 @@ class StagedAuditUiSession(QtCore.QObject):
             QtCore.Qt.QueuedConnection,
         )
         self._worker.batch_progress.connect(self._on_batch_progress)
+        if self.queue is not None:
+            model = self.queue.model()
+            model.thumbnail_requested.connect(self._worker.read_thumbnail)
+            self._worker.thumbnail_ready.connect(model.thumbnail_ready)
         self.worker_thread.finished.connect(self._worker.deleteLater)
         self.worker_thread.finished.connect(self._on_thread_finished)
         self.worker_thread.start()
@@ -1002,6 +1184,8 @@ class StagedAuditUiSession(QtCore.QObject):
             self._apply_operation_result(operation["kind"], result)
         except Exception as exc:  # noqa: B902
             self._warn(exc)
+        if self.queue is not None and not self._finish_requested:
+            self.queue.model().update_rows(self.items, self.current_image_id)
         if self._finish_requested and self._active_operation is None:
             self._begin_shutdown()
 
@@ -1014,6 +1198,8 @@ class StagedAuditUiSession(QtCore.QObject):
             self._batch_cancel = None
         self._set_operation_busy(False)
         self._warn(exc)
+        if self.queue is not None:
+            self.queue.model().select(self.current_image_id)
         if self._finish_requested:
             self._begin_shutdown()
 
@@ -1053,6 +1239,15 @@ class StagedAuditUiSession(QtCore.QObject):
         self._present_item(result["item"])
 
     def _apply_operation_result(self, kind, result):
+        # Use the decision's verified status even after moving to another
+        # picture. A concurrent display read can see the revision change.
+        if self.queue is not None and kind in {"approve", "needs_fix", "batch_approve"}:
+            changes = result["items"] if kind == "batch_approve" else [result["item"]]
+            for change in changes:
+                if "display_status" in change:
+                    self.widget.empty_annotation_controller.set_row_status(
+                        change["canonical_image_path"], change["display_status"]
+                    )
         if kind == "batch_prepare":
             if self._finish_requested:
                 return
@@ -1138,7 +1333,14 @@ class StagedAuditUiSession(QtCore.QObject):
         elif kind == "approve":
             self._start_next_pending()
         elif kind == "needs_fix":
-            self._refresh_display(item)
+            if self.queue is not None:
+                self._displayed_observation["item_revision"] = item[
+                    "item_revision"
+                ]
+            if self.queue is not None and self.queue.model().rowCount() > 1:
+                self._start_next_pending()
+            else:
+                self._refresh_display(item)
         else:
             raise ValueError(f"unknown audit result: {kind}")
 
@@ -1194,6 +1396,8 @@ class StagedAuditUiSession(QtCore.QObject):
                 getattr(self.widget, "dirty", False)
             ):
                 raise StagedAuditError("audit_save_failed")
+            if self.queue is not None:
+                self._publish_pending_count(self.current_image_id)
         else:
             filename = getattr(self.widget, "filename", None)
             self.widget.set_clean()
@@ -1213,7 +1417,9 @@ class StagedAuditUiSession(QtCore.QObject):
             self.widget,
         )
         for role, key in (
-            (QtWidgets.QMessageBox.Save, "save"),
+            (QtWidgets.QMessageBox.Save, (
+                "save_as_approved" if self.queue is not None else "save"
+            )),
             (QtWidgets.QMessageBox.Discard, "discard"),
             (QtWidgets.QMessageBox.Cancel, "cancel"),
         ):
@@ -1253,8 +1459,15 @@ class StagedAuditUiSession(QtCore.QObject):
             if index is not None:
                 file_list.setCurrentRow(index)
         try:
+            if self.queue is not None:
+                # A pending-image preview may have cleared the canvas. Let
+                # the synchronous loader establish the new editing state.
+                self.guard.set_transaction_busy(False)
             if not self.widget.load_file(image_path):
                 raise StagedAuditError("audit_image_load_failed", image_id)
+        except Exception:
+            self.guard.set_transaction_busy(True)
+            raise
         finally:
             if file_list is not None:
                 file_list.blockSignals(blocked)
@@ -1265,6 +1478,10 @@ class StagedAuditUiSession(QtCore.QObject):
                 "review_semantic_digest", "review_image_digest",
             ) if key in item
         }
+        if self.queue is not None:
+            for key in ("audit_scope", "item_revision"):
+                if key in item:
+                    self._displayed_observation[key] = item[key]
         if hasattr(self.widget, "label_file"):
             self._displayed_observation["review_semantic_digest"] = getattr(
                 self.widget.label_file, "semantic_digest", None,
@@ -1291,11 +1508,16 @@ class StagedAuditUiSession(QtCore.QObject):
             clear_error=clear_error,
             can_decide=self._item_presented,
         )
-        self.dialog.set_position(
-            next(i + 1 for i, value in enumerate(self.items)
-                 if value["image_id"] == item["image_id"]),
-            len(self.items),
-        )
+        if self.queue is None:
+            self.dialog.set_position(
+                next(i + 1 for i, value in enumerate(self.items)
+                     if value["image_id"] == item["image_id"]),
+                len(self.items),
+            )
+        else:
+            self.dialog.previous_button.setEnabled(
+                self.queue.currentIndex().row() > 0
+            )
         if self._summary is not None:
             self.dialog.set_summary(self._summary)
 
@@ -1440,7 +1662,7 @@ class StagedAuditUiSession(QtCore.QObject):
             self._ensure_clean_and_coordinated()
             return self._submit(
                 "approve",
-                self._decision_payload(),
+                self._decision_payload(saved=True),
             )
         except Exception as exc:  # noqa: B902
             self._warn(exc)
@@ -1459,8 +1681,14 @@ class StagedAuditUiSession(QtCore.QObject):
             self._warn(exc)
             return False
 
-    def _decision_payload(self):
+    def _decision_payload(self, *, saved=False):
         observed = dict(self._displayed_observation)
+        if saved and self.queue is not None:
+            # Saving the displayed edits created a new staged revision, even
+            # when the initial observation came from the project ledger.
+            observed.pop("item_revision", None)
+            if "audit_scope" in observed:
+                observed["audit_scope"] = "STAGED"
         label = getattr(self.widget, "label_file", None)
         semantic = getattr(label, "semantic_digest", None)
         if semantic is not None:
@@ -1474,6 +1702,9 @@ class StagedAuditUiSession(QtCore.QObject):
             current = self._current_item()["sequence"]
             candidates = [
                 item for item in self.items if item["sequence"] < current
+                and (
+                    self.queue is None or item["review_status"] in _REVIEWABLE
+                )
             ]
             if candidates:
                 return self._start_load(candidates[-1]["image_id"])
@@ -1497,9 +1728,7 @@ class StagedAuditUiSession(QtCore.QObject):
             (
                 item
                 for item in self.items
-                if item["review_status"] in {
-                    "pending", "needs_fix", "stale", "conflict"
-                }
+                if item["review_status"] in _REVIEWABLE
                 and item["image_id"] not in self._deferred_ids
             ),
             key=lambda value: value["sequence"],
@@ -1508,6 +1737,14 @@ class StagedAuditUiSession(QtCore.QObject):
         if not candidates:
             candidates = [
                 item for item in pending if item["sequence"] < current
+            ]
+        if self.queue is not None and not candidates:
+            # Skipped images stay selectable and rejoin the next pass.
+            candidates = [
+                item for item in self.items
+                if item["review_status"] in _REVIEWABLE
+                and item["image_id"] in self._deferred_ids
+                and item["image_id"] != self.current_image_id
             ]
         if candidates:
             return self._start_load(candidates[0]["image_id"])
@@ -1566,6 +1803,8 @@ class StagedAuditUiSession(QtCore.QObject):
                 )
                 self.widget._delete_review_resume = (self.client, state)
             self._closed = True
+            if self.deletion and self.deletion.readonly:
+                self.deletion.release_controls()
             self._set_operation_busy(False)
             self.guard.release()
             if self.deletion:
@@ -1618,6 +1857,12 @@ class StagedAuditUiSession(QtCore.QObject):
                 0,
                 lambda: self.safe_to_close.emit(generation),
             )
+        elif self.queue is not None:
+            callback = getattr(self.widget, "return_from_inline_review", None)
+            if callable(callback):
+                callback()
+            # This sidebar can be entered repeatedly within one open window.
+            self.deleteLater()
 
     def _publish_pending_count(self, image_id=None, *, image_ids=None):
         refresh_counts = getattr(

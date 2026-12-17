@@ -9,6 +9,7 @@ from unittest import mock
 
 from PIL import Image
 from PyQt5 import QtCore, QtWidgets
+from PyQt5.QtTest import QTest
 import pytest
 
 import anylabeling.config as config
@@ -76,6 +77,9 @@ def _host(tmp_path, n=4):
     host.pending_delete_ids = frozenset()
     host.mark_image_pending_delete = mark
     host.unmark_image_pending_delete = restore
+    host.set_pending_delete_ids = lambda ids: setattr(
+        host, "pending_delete_ids", frozenset(ids)
+    )
     host.request_pending_delete_review = mock.Mock(return_value=False)
     return host
 
@@ -83,6 +87,11 @@ def _host(tmp_path, n=4):
 @pytest.fixture(scope="session", autouse=True)
 def application():
     return QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+
+
+@pytest.fixture(autouse=True)
+def isolated_config(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "_work_directory", str(tmp_path))
 
 
 @pytest.fixture
@@ -117,9 +126,15 @@ def panel(tmp_path):
         w.clear_auto_labeling_host_context()
         w.hide()
         window.close()
-        w.deleteLater()
         config.current_config_file = w._test_previous_config_file
         app.processEvents()
+        # processEvents alone does not drain deferred deletes. Retire the
+        # previous window's actions and timers before building the next one.
+        for obj in (w, window):
+            obj.deleteLater()
+            QtCore.QCoreApplication.sendPostedEvents(
+                obj, QtCore.QEvent.DeferredDelete
+            )
 
 
 def test_legacy_embed_redirects_and_standalone_is_unchanged():
@@ -143,7 +158,7 @@ def test_legacy_embed_redirects_and_standalone_is_unchanged():
 
 
 def test_delete_controls_are_visible_in_embedded_window(panel):
-    w, _, ctrl = panel
+    w, host, ctrl = panel
     app = QtWidgets.QApplication.instance()
     window = w.parent.parent
     outer = QtWidgets.QDialog()
@@ -157,14 +172,31 @@ def test_delete_controls_are_visible_in_embedded_window(panel):
 
     try:
         app.processEvents()
-        assert shown(w.label_instruction) and shown(ctrl.review)
-        assert not shown(ctrl.banner) and not shown(ctrl.undo)
+        assert shown(w.label_instruction)
+        tabs = w.right_sidebar_tabs
+        assert tabs.cornerWidget() is None
+        assert tabs.count() == 3 and tabs.widget(2) is ctrl.page
+        assert tabs.tabText(2) == "待删除 0 张" and not shown(ctrl.bar)
         ctrl.action.trigger()
         app.processEvents()
         assert ctrl.current == "id1"
         assert shown(ctrl.undo) and shown(ctrl.notice)
+        assert not shown(ctrl.button)
+        assert tabs.tabText(2) == "待删除 1 张"
+        QTest.mouseClick(
+            tabs.tabBar(), QtCore.Qt.LeftButton,
+            pos=tabs.tabBar().tabRect(2).center(),
+        )
+        app.processEvents()
+        assert tabs.currentWidget() is ctrl.page
+        assert shown(ctrl.listing) and ctrl.listing.model().rowCount() == 1
+        host.request_pending_delete_review.assert_not_called()
         assert "original-0.png" in ctrl.notice.text()
-        w.file_list_widget.setCurrentRow(0)
+        index = ctrl.listing.model().index(0, 0)
+        QTest.mouseClick(
+            ctrl.listing.viewport(), QtCore.Qt.LeftButton,
+            pos=ctrl.listing.visualRect(index).center(),
+        )
         app.processEvents()
         assert ctrl.current == "id0" and ctrl.readonly
         assert shown(ctrl.banner) and "只读" in ctrl.banner.text()
@@ -174,12 +206,59 @@ def test_delete_controls_are_visible_in_embedded_window(panel):
         app.processEvents()
         assert ctrl.current == "id0" and not ctrl.readonly
         assert shown(w.label_instruction) and not shown(ctrl.banner)
-        assert not shown(ctrl.undo)
+        assert not shown(ctrl.bar) and tabs.tabText(2) == "待删除 0 张"
+        assert not shown(ctrl.listing) and shown(ctrl.hint)
     finally:
         outer.hide()
         window.takeCentralWidget()
         window.setParent(None)
         outer.deleteLater()
+
+
+def test_inline_history_never_requests_close_with_pending_images(panel):
+    w, host, ctrl = panel
+    host.request_historical_review = mock.Mock(return_value=True)
+    host.inline_review = True
+    host.audit_client = _AuditClient([
+        dict(_item("id3", 3), canonical_image_path=w.image_list[3])
+    ])
+    for _ in range(3):
+        ctrl.action.trigger()
+    w.set_auto_labeling_pending_review_count(1, scope="historical")
+    tabs = w.right_sidebar_tabs
+    tabs.setCurrentWidget(w.audit_sidebar_page)
+    assert _wait_until(lambda: ctrl.audit and ctrl.audit._item_presented)
+    assert ctrl.current == "id3"
+    host.request_historical_review.assert_not_called()
+    host.request_pending_delete_review.assert_not_called()
+    assert tabs.currentWidget() is w.audit_sidebar_page
+    tabs.setCurrentWidget(ctrl.page)
+    ctrl._preview(ctrl.listing.model().index(1, 0))
+    assert ctrl.current == "id1" and ctrl.readonly
+    tabs.setCurrentWidget(w.audit_sidebar_page)
+    assert _wait_until(lambda: ctrl.audit.is_idle() and ctrl.current == "id3")
+    tabs.setCurrentWidget(w.labels_sidebar_page)
+    assert _wait_until(lambda: ctrl.audit is None)
+    assert ctrl.current == "id3" and not ctrl.readonly
+    assert len(host.pending_delete_ids) == 3
+    tabs.setCurrentWidget(ctrl.page)
+    ctrl._preview(ctrl.listing.model().index(0, 0))
+    assert ctrl.readonly and not w.auto_labeling_widget.isEnabled()
+    tabs.setCurrentWidget(w.audit_sidebar_page)
+    assert _wait_until(lambda: ctrl.audit and ctrl.audit._item_presented)
+    assert w.canvas.isEnabled() and not w.auto_labeling_widget.isEnabled()
+    tabs.setCurrentWidget(ctrl.page)
+    ctrl._preview(ctrl.listing.model().index(1, 0))
+    assert ctrl.readonly
+    ctrl.return_button.click()
+    assert _wait_until(lambda: ctrl.audit is None)
+    assert w.auto_labeling_widget.isEnabled() and ctrl.current == "id3"
+    tabs.setCurrentWidget(ctrl.page)
+    ctrl.restore_all.click()
+    assert not host.pending_delete_ids and ctrl.listing.model().rowCount() == 0
+    ctrl.return_button.click()
+    assert tabs.currentWidget() is w.labels_sidebar_page
+    assert ctrl.current == "id3"
 
 
 def test_mark_undo_lookback_navigation_and_empty(panel):
@@ -260,21 +339,22 @@ def test_mark_undo_lookback_navigation_and_empty(panel):
     action.trigger()
     action.trigger()
     assert not w.filename and not w.image_path and w.image.isNull()
-    assert not action.isEnabled() and ctrl.review.isEnabled()
+    assert not action.isEnabled() and ctrl.listing.model().rowCount() == 4
     assert not w.actions.delete_file.isEnabled()
     assert not w.save_file() and not w.delete_file()
     assert w.image_list == paths and w.fn_to_index == original_map
-    ctrl.review.click()
+    w.right_sidebar_tabs.setCurrentWidget(ctrl.page)
     assert len(host.pending_delete_ids) == 4
     ctrl.undo.click()
     assert ctrl.current == "id2" and action.isEnabled()
-    host.request_pending_delete_review.side_effect = (
-        lambda: host.unmark_image_pending_delete("id1") or True
-    )
-    ctrl.review.click()
+    ctrl.listing.setCurrentIndex(ctrl.listing.model().index(1, 0))
+    ctrl.restore_selected.click()
     assert ctrl.current == "id2" and host.pending_delete_ids == {"id0", "id3"}
     w.open_prev_image()
     assert ctrl.current == "id1"
+    ctrl.listing.selectAll()
+    ctrl.restore_selected.click()
+    assert not host.pending_delete_ids and ctrl.listing.model().rowCount() == 0
 
 
 def test_failure_and_save_barrier_are_bound_to_displayed_id(panel):

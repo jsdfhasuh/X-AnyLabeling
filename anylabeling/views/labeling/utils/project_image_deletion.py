@@ -6,7 +6,7 @@ from PyQt5 import QtCore, QtGui, QtWidgets
 
 from .auto_labeling_host import _canonical, _record_value
 from .auto_labeling_i18n import _configured_text_v1
-from .empty_annotation import NAME_ROLE, PENDING_ROLE
+from .empty_annotation import AnnotationStatusDelegate, NAME_ROLE, PENDING_ROLE
 from .qt import new_icon
 
 
@@ -33,6 +33,18 @@ def _describe(action, title, hint, icon):
     action.setIcon(icon)
 
 
+class _PendingImages(QtCore.QSortFilterProxyModel):
+    """Share file identity and status without exposing the file checkboxes."""
+
+    def flags(self, index):
+        return super().flags(index) & ~QtCore.Qt.ItemIsUserCheckable
+
+    def data(self, index, role=QtCore.Qt.DisplayRole):
+        if role in (QtCore.Qt.CheckStateRole, PENDING_ROLE):
+            return None
+        return super().data(index, role)
+
+
 class ProjectImageDeletion(QtCore.QObject):
     """Keep row identity/annotation status and the host's ID set separate."""
 
@@ -43,13 +55,15 @@ class ProjectImageDeletion(QtCore.QObject):
         self.action = widget.actions.delete_image_file
         self.undo_id = self.waiting_id = None
         self.readonly = False
-        self.busy = False
         self._disabled = {}
         self._by_path = {}
         self._rows = {}
+        self._review_rows = {}
+        self.review_needs_refresh = False
         self._mark_icon = _warning_icon()
         self._restore_icon = new_icon("undo")
         self._setup_actions()
+        self._setup_pending_page()
         self._setup_bar()
         widget.annotation_save_controller.finished.connect(self._saved)
         widget.annotation_load_controller.finished.connect(self.displayed)
@@ -89,6 +103,97 @@ class ProjectImageDeletion(QtCore.QObject):
         w.actions.tool = tool[:i] + (None, self.action) + tool[i:]
         w.populate_mode_actions()
 
+    def _setup_pending_page(self):
+        w = self.widget
+        self.page = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(self.page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.hint = QtWidgets.QLabel()
+        self.hint.setAlignment(QtCore.Qt.AlignCenter)
+        self.hint.setWordWrap(True)
+        layout.addWidget(self.hint)
+        self.listing = QtWidgets.QListView()
+        model = _PendingImages(self.listing)
+        model.setFilterRole(PENDING_ROLE)
+        model.setFilterFixedString(self.text("Pending deletion"))
+        # Unchecked historical images can be marked while reviewing. Keep
+        # them out of the Labels list, its progress and normal navigation.
+        source = w.file_list_widget.model()
+        self._extra = QtGui.QStandardItemModel(0, 1, model)
+        if getattr(self.host, "review_only_image_ids", ()):
+            combined = QtCore.QConcatenateTablesProxyModel(model)
+            combined.addSourceModel(source)
+            combined.addSourceModel(self._extra)
+            source = combined
+        model.setSourceModel(source)
+        self.listing.setModel(model)
+        self.listing.setItemDelegate(AnnotationStatusDelegate(self.listing))
+        self.listing.setSelectionMode(
+            QtWidgets.QAbstractItemView.ExtendedSelection
+        )
+        self.listing.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        self.listing.clicked.connect(self._preview)
+        self.listing.activated.connect(self._preview)
+        layout.addWidget(self.listing, 1)
+        self.restore_selected = QtWidgets.QPushButton(
+            self.text("Restore selected")
+        )
+        self.restore_selected.setAutoDefault(False)
+        self.restore_selected.clicked.connect(self._restore_selected)
+        self.restore_all = QtWidgets.QPushButton(self.text("Restore all"))
+        self.restore_all.setAutoDefault(False)
+        self.restore_all.clicked.connect(lambda: self._restore_ids(self.pending))
+        buttons = QtWidgets.QHBoxLayout()
+        buttons.addWidget(self.restore_selected)
+        buttons.addWidget(self.restore_all)
+        layout.addLayout(buttons)
+        self.return_button = QtWidgets.QPushButton(self.text("Return to labeling"))
+        self.return_button.setAutoDefault(False)
+        self.return_button.clicked.connect(
+            lambda: w.right_sidebar_tabs.setCurrentWidget(w.labels_sidebar_page)
+        )
+        layout.addWidget(self.return_button)
+        self.listing.selectionModel().selectionChanged.connect(
+            self.refresh_controls
+        )
+        w.right_sidebar_tabs.addTab(self.page, "")
+
+    def _preview(self, index):
+        path = index.data()
+        image_id = self.image_id(path)
+        if (
+            not self._idle()
+            or image_id == self.current
+            or not self.host.is_image_pending_delete(image_id)
+        ):
+            return
+        if self.audit:
+            self.select_during_review(path)
+        elif (
+            self.widget.annotation_load_controller.available()
+            or self.widget.may_continue()
+        ):
+            self.widget.request_load_file(path)
+
+    def _restore_selected(self):
+        self._restore_ids({
+            self.image_id(index.data())
+            for index in self.listing.selectionModel().selectedRows()
+        })
+
+    def _restore_ids(self, ids):
+        if not self._idle():
+            return
+        pending = self.pending
+        if not ids or not ids <= pending:
+            return
+        try:
+            self.host.set_pending_delete_ids(pending - ids)
+        except Exception as exc:
+            self._warning(exc)
+            return
+        self._after_restore(ids)
+
     def _setup_bar(self):
         w = self.widget
         self.filter = QtWidgets.QComboBox()
@@ -97,8 +202,9 @@ class ProjectImageDeletion(QtCore.QObject):
         )
         self.filter.currentIndexChanged.connect(self.apply_filter)
         w.file_dock.widget().layout().insertWidget(0, self.filter)
-        bar = QtWidgets.QWidget(w.label_instruction.parentWidget())
-        layout = QtWidgets.QHBoxLayout(bar)
+
+        self.bar = QtWidgets.QWidget(w.label_instruction.parentWidget())
+        layout = QtWidgets.QHBoxLayout(self.bar)
         layout.setContentsMargins(6, 0, 6, 0)
         self.banner = QtWidgets.QLabel()
         self.banner.setTextFormat(QtCore.Qt.PlainText)
@@ -115,24 +221,32 @@ class ProjectImageDeletion(QtCore.QObject):
         self.undo.clicked.connect(self.undo_last)
         self.back = QtWidgets.QPushButton(self.text("Return to review"))
         self.back.clicked.connect(self.return_to_review)
-        self.review = QtWidgets.QPushButton()
-        self.review.clicked.connect(self.open_review)
         for item in (
             self.button,
             self.banner,
             self.back,
             self.notice,
             self.undo,
-            self.review,
         ):
             layout.addWidget(item, int(item is self.notice))
-        w._central_layout.insertWidget(1, bar)
-        bar.show()
+        w._central_layout.insertWidget(1, self.bar)
 
     def bind_rows(self):
         w = self.widget
         self._by_path.clear()
         self._rows.clear()
+        self._review_rows.clear()
+        self._extra.setRowCount(0)
+        extra_ids = getattr(self.host, "review_only_image_ids", ())
+        if extra_ids:
+            for path, record in self.host.image_records_by_path.items():
+                image_id = _record_value(record, "image_id")
+                if image_id not in extra_ids:
+                    continue
+                self._by_path[path] = image_id
+                self._review_rows[image_id] = record
+                if self.host.is_image_pending_delete(image_id):
+                    self._update_row(image_id)
         with QtCore.QSignalBlocker(w.file_list_widget):
             for i, path in enumerate(w.image_list):
                 records = self.host.image_records_by_path
@@ -153,7 +267,33 @@ class ProjectImageDeletion(QtCore.QObject):
                 self._update_row(image_id)
         self.displayed()
 
+    def _title(self, image_id):
+        if image_id in self._review_rows:
+            record = self._review_rows[image_id]
+            group = _record_value(record, "group")
+            name = _record_value(record, "name")
+            return f"{group} / {name}" if group else name
+        row = self._rows.get(image_id)
+        if row is not None:
+            return self.widget.file_list_widget.item(row).data(NAME_ROLE)
+        return None
+
     def _update_row(self, image_id):
+        if image_id in self._review_rows:
+            path = _record_value(
+                self._review_rows[image_id], "canonical_session_image_path"
+            )
+            rows = self._extra.findItems(path)
+            if not self.host.is_image_pending_delete(image_id):
+                for item in rows:
+                    self._extra.removeRow(item.row())
+            elif not rows:
+                item = QtGui.QStandardItem(path)
+                item.setData(self._title(image_id), NAME_ROLE)
+                item.setToolTip(self._title(image_id))
+                item.setData(self.text("Pending deletion"), PENDING_ROLE)
+                self._extra.appendRow(item)
+            return
         item = self.widget.file_list_widget.item(self._rows[image_id])
         pending = self.host.is_image_pending_delete(image_id)
         item.setData(
@@ -182,10 +322,7 @@ class ProjectImageDeletion(QtCore.QObject):
         return _record_value(record, "image_id")
 
     def current_name(self):
-        row = self._rows.get(self.current)
-        if row is not None:
-            return self.widget.file_list_widget.item(row).data(NAME_ROLE)
-        return None
+        return self._title(self.current)
 
     def read_only_display(self):
         return (
@@ -201,7 +338,7 @@ class ProjectImageDeletion(QtCore.QObject):
     def navigate(self, step, checked=None, *, wrap=False, load=True):
         """Filters affect only list visibility, never manifest order."""
         w = self.widget
-        if self.audit or self.waiting_id or self.busy:
+        if self.audit or self.waiting_id:
             return False
         loader = w.annotation_load_controller
         current = loader.target or w.filename
@@ -287,9 +424,9 @@ class ProjectImageDeletion(QtCore.QObject):
 
     def _align_review_row(self, image_id):
         """Keep the list on the displayed ID, regardless of path spelling."""
-        row = self._rows.get(image_id)
+        row = self._rows.get(image_id, -1)
         listing = self.widget.file_list_widget
-        if row is not None and listing.currentRow() != row:
+        if listing.currentRow() != row:
             with QtCore.QSignalBlocker(listing):
                 listing.setCurrentRow(row)
 
@@ -300,7 +437,7 @@ class ProjectImageDeletion(QtCore.QObject):
             self._align_review_row(current)
         pending = self.host.is_image_pending_delete(current)
         empty = bool(
-            self._rows and not current and len(self._rows) == len(self.pending)
+            self._rows and not current and self._rows.keys() <= self.pending
         )
         if pending or empty:
             self.readonly = True
@@ -316,16 +453,35 @@ class ProjectImageDeletion(QtCore.QObject):
         self.banner.setText(message)
         self.banner.setVisible(bool(message))
         self.widget.label_instruction.setVisible(not message)
-        self._has_pending = bool(self.pending)
-        self.review.setText(
-            self.text("View pending images")
-            if empty
-            else self.text("{count} pending deletion", count=len(self.pending))
+        count = len(self.pending)
+        self._has_pending = bool(count)
+        tabs = self.widget.right_sidebar_tabs
+        tabs.setTabText(
+            tabs.indexOf(self.page),
+            self.text("{count} pending deletion", count=count),
         )
+        self.hint.setText(
+            self.text("Select to preview. Confirm deletion on close.")
+            if count
+            else self.text("No images pending deletion.")
+        )
+        self.listing.setVisible(bool(count))
+        self.restore_selected.setVisible(bool(count))
+        self.restore_all.setVisible(bool(count))
+        self.return_button.setVisible(bool(getattr(self.host, "inline_review", False)))
         self.back.setVisible(bool(pending and self.audit))
-        self.undo.setVisible(self.undo_id in self.pending)
-        if self.undo_id not in self.pending:
-            self.notice.clear()
+        can_undo = self.undo_id in self.pending
+        self.undo.setVisible(can_undo and not pending)
+        notice = ""
+        if pending:
+            notice = self.current_name() or ""
+        elif can_undo:
+            notice = self.text(
+                "Marked for deletion: {name}", name=self._title(self.undo_id)
+            )
+        self.notice.setText(notice)
+        self.notice.setToolTip(notice)
+        self.bar.setVisible(bool(message) or can_undo)
         self.refresh_controls()
 
     def _show_action(self, pending):
@@ -343,7 +499,7 @@ class ProjectImageDeletion(QtCore.QObject):
                 self.text("Confirm deletion on close"),
                 self._mark_icon,
             )
-        self.button.setStyleSheet("" if pending else "color:#dc3545")
+        self.button.setVisible(pending)
 
     def _idle(self):
         w = self.widget
@@ -354,8 +510,7 @@ class ProjectImageDeletion(QtCore.QObject):
         if self.audit and not self.audit.deletion_idle():
             return False
         return not (
-            self.busy
-            or self.waiting_id
+            self.waiting_id
             or not self.host.images_ready
             or self.host.annotation_session_lease.released
             or w.annotation_load_controller.pending
@@ -372,7 +527,9 @@ class ProjectImageDeletion(QtCore.QObject):
         )
 
     def _can_change(self):
-        if self.current not in self._rows or not self._idle():
+        if not self._idle() or (
+            self.current not in self._rows and self.current not in self._review_rows
+        ):
             return False
         if self.widget.image is None or self.widget.image.isNull():
             return False
@@ -391,7 +548,10 @@ class ProjectImageDeletion(QtCore.QObject):
         self.undo.setEnabled(
             enabled and self.host.is_image_pending_delete(self.undo_id)
         )
-        self.review.setEnabled(enabled)
+        self.restore_selected.setEnabled(
+            enabled and self.listing.selectionModel().hasSelection()
+        )
+        self.restore_all.setEnabled(enabled)
         self.back.setEnabled(enabled)
 
     def trigger(self):
@@ -435,12 +595,6 @@ class ProjectImageDeletion(QtCore.QObject):
             self._warning(exc)
             return False
         self.undo_id = image_id
-        row = w.file_list_widget.item(self._rows[image_id])
-        message = self.text(
-            "Marked for deletion: {name}", name=row.data(NAME_ROLE)
-        )
-        self.notice.setText(message)
-        self.notice.setToolTip(message)
         self._changed({image_id})
         if self.audit:
             self.audit.refresh_after_deletion()
@@ -478,32 +632,24 @@ class ProjectImageDeletion(QtCore.QObject):
 
     def _after_restore(self, restored):
         self._changed(restored)
-        if self.audit:
+        if (
+            self.audit and getattr(self.host, "inline_review", False)
+            and self.widget.right_sidebar_tabs.currentWidget() is self.page
+        ):
+            self.review_needs_refresh = True
+            self.widget.refresh_auto_labeling_pending_review_counts()
+            if self.current in restored:
+                self.clear_display()
+        elif self.audit:
             self.audit.refresh_after_deletion(self.current)
-        elif self.current is None and restored:
-            index = min(self._rows[i] for i in restored)
+        elif self.current in self._review_rows and self.current in restored:
+            self.widget.return_from_inline_review()
+        elif self.current is None and restored & self._rows.keys():
+            index = min(self._rows[i] for i in restored if i in self._rows)
             self.widget.request_load_file(self.widget.image_list[index])
 
     def undo_last(self):
         self._restore(self.undo_id)
-
-    def open_review(self):
-        if not self._idle() or not self.pending:
-            return
-        before = self.pending
-        self.busy = True
-        self.refresh_controls()
-        try:
-            if not self.host.request_pending_delete_review():
-                return
-        except Exception as exc:
-            self._warning(exc)
-            return
-        finally:
-            self.busy = False
-            self.refresh_controls()
-        if before != self.pending:
-            self._after_restore(before - self.pending)
 
     def select_during_review(self, path):
         self._align_review_row(self.current)

@@ -6800,6 +6800,13 @@ Original images backed up to:
 </context>
 <context>
     <name>AutoLabelingReview</name>
+    <message><source>Images to check</source><translation>待检查图片</translation></message>
+    <message><source>Earlier labels</source><translation>历史标注</translation></message>
+    <message><source>Current session</source><translation>本次标注</translation></message>
+    <message><source>Return to labeling</source><translation>返回标注</translation></message>
+    <message><source>Skip</source><translation>跳过</translation></message>
+    <message><source>Save and confirm</source><translation>保存并确认</translation></message>
+    <message><source>Finish the current edit or operation before checking labels.</source><translation>请先完成当前编辑或等待操作结束，再检查标注。</translation></message>
     <message>
         <source>Batch confirm...</source>
         <translation>批量确认…</translation>
@@ -7066,6 +7073,11 @@ Original images backed up to:
     <message><source>All images are marked for deletion</source><translation>全部图片已标记删除</translation></message>
     <message><source>View pending images</source><translation>查看待删除图片</translation></message>
     <message><source>{count} pending deletion</source><translation>待删除 {count} 张</translation></message>
+    <message><source>No images pending deletion.</source><translation>暂无待删除图片</translation></message>
+    <message><source>Select to preview. Confirm deletion on close.</source><translation>点击图片可预览，关闭窗口时确认删除。</translation></message>
+    <message><source>Restore selected</source><translation>恢复选中图片</translation></message>
+    <message><source>Restore all</source><translation>全部恢复</translation></message>
+    <message><source>Return to labeling</source><translation>返回标注</translation></message>
     <message><source>Restore image</source><translation>恢复图片</translation></message>
     <message><source>Remove the deletion mark for this image</source><translation>取消这张图片的删除标记</translation></message>
     <message><source>Mark for deletion</source><translation>标记删除</translation></message>
