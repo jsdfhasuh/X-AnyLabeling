@@ -31,7 +31,7 @@ from anylabeling.views.labeling.utils.auto_labeling_run_store import (
     InMemoryCommitStoreV1,
 )
 
-from .auto_labeling_host import image_pending_delete
+from .auto_labeling_host import image_pending_delete, labeling_records
 from .auto_labeling_sequence import (
     FastRunOptionsV1,
     SequenceRunOptionsV1,
@@ -431,7 +431,7 @@ def create_host_sequence_activation_v1(context, options):
     if options.workset_source != "SESSION_WORKSET":
         raise FastControllerError("host_workset_source_invalid")
     records = sorted(
-        context.image_records_by_path.values(),
+        labeling_records(context),
         key=lambda value: _record_value(value, "manifest_sequence"),
     )
     if not records:

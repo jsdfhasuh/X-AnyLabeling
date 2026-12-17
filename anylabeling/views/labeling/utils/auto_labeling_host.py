@@ -65,6 +65,15 @@ def _canonical(path):
     return os.path.normcase(os.path.realpath(os.path.abspath(path)))
 
 
+def labeling_records(context):
+    """Only the user's original selection is eligible for batch inference."""
+    excluded = getattr(context, "review_only_image_ids", ())
+    return (
+        record for record in context.image_records_by_path.values()
+        if _record_value(record, "image_id") not in excluded
+    )
+
+
 def image_pending_delete(context, image_id):
     """One host predicate for both sequence and legacy inference."""
     check = getattr(context, "is_image_pending_delete", None)

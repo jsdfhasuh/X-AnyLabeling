@@ -9,6 +9,7 @@ from anylabeling.services.auto_labeling.prediction_runner import (
 )
 from anylabeling.views.labeling.utils.auto_labeling_host import (
     image_pending_delete,
+    labeling_records,
     validate_auto_labeling_host_context,
 )
 from anylabeling.views.labeling.utils.auto_labeling_i18n import (
@@ -895,7 +896,7 @@ class FastRunUiSession(_LocalizedRunView, QtCore.QObject):
         if getattr(context, "project_image_deletion_enabled", False):
             ranges = {"ALL_IMAGES": [0, 0], "CURRENT_TO_END": [0, 0]}
             records = sorted(
-                context.image_records_by_path.values(),
+                labeling_records(context),
                 key=lambda record: _record_value(record, "manifest_sequence"),
             )
             total = 0
@@ -934,7 +935,7 @@ class FastRunUiSession(_LocalizedRunView, QtCore.QObject):
             total = len(image_paths)
             host_failed = 0
         else:
-            records = list(context.image_records_by_path.values())
+            records = list(labeling_records(context))
             label_paths = [
                 _record_value(record, "canonical_session_label_path")
                 for record in records

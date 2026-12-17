@@ -504,9 +504,10 @@ def test_batch_confirmation_refreshes_visible_review_counts(panel):
 
 def test_legacy_and_continuous_use_same_filtered_ids(tmp_path):
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
-    host = _host(tmp_path, 20)
+    host = _host(tmp_path, 21)
+    host.review_only_image_ids = frozenset({"id20"})
     host.pending_delete_ids = frozenset(f"id{i}" for i in [0, 3, 8, 12, 19])
-    paths = list(host.image_records_by_path)
+    paths = list(host.image_records_by_path)[:20]
     eligible = [
         Path(p).stem
         for p in paths
