@@ -969,6 +969,10 @@ class YOLO(Model):
         self, prediction, task="det", conf_thres=0.25, classes=None
     ):
         x = prediction[prediction[:, 4] >= conf_thres]
+        if self.model_type in {"yolov10", "yolo26"} and self.task == "det":
+            ids = x[:, -1]
+            if not (np.isfinite(ids) & (ids == np.floor(ids)) & (ids >= 0) & (ids < self.nc)).all():
+                raise ValueError("检测输出的类别编号无效，应为类别表内的非负整数。")
         x[:, -1] = x[:, -1].astype(int)
         if classes is not None:
             x = x[np.isin(x[:, -1], classes)]
