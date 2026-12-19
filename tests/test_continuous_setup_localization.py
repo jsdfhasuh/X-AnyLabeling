@@ -5,13 +5,14 @@ import unittest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt5 import QtWidgets
+from PyQt5 import QtCore, QtWidgets
 
 from anylabeling.views.labeling.utils.auto_labeling_i18n import (
     auto_labeling_text_v1,
 )
 from anylabeling.views.labeling.widgets.auto_labeling_run_dialog import (
     ContinuousRunSetupDialog, FastRunProgressDialog,
+    _model_summary_title,
 )
 
 
@@ -54,6 +55,28 @@ class ContinuousSetupLocalizationTests(unittest.TestCase):
             "filter": "ALL", "write_policy": "SKIP_EXISTING",
         })
 
+    def test_history_name_keeps_list_disambiguation_and_snapshot(self):
+        config = {
+            "history_model": True, "model_display_name": "划痕",
+            "model_list_label": "划痕-(12:00) · 1d656617",
+            "display_name": "original title",
+        }
+        snapshot = {"model_name": "model__1d656617"}
+        title, internal = _model_summary_title(config, snapshot)
+        self.assertEqual(title, config["model_list_label"])
+        self.assertEqual(snapshot, {"model_name": "model__1d656617"})
+        dialog = ContinuousRunSetupDialog(
+            {}, {"model_name": title, "internal_name": internal},
+            current_anchor_available=True, parent=self.parent,
+        )
+        self.addCleanup(dialog.close)
+        self.assertIn(title, dialog.model_label.toolTip())
+        self.assertIn(internal, dialog.model_label.toolTip())
+        self.assertFalse(dialog.windowFlags() & QtCore.Qt.WindowContextHelpButtonHint)
+        del config["model_list_label"]
+        self.assertEqual(_model_summary_title(config, snapshot)[0], "划痕")
+        self.assertEqual(_model_summary_title({}, snapshot)[0], internal)
+
     def test_modes_keep_preview_delay_without_changing_other_options(self):
         dialog = self.dialog
         dialog.delay_spin.setValue(3.5)
@@ -69,6 +92,7 @@ class ContinuousSetupLocalizationTests(unittest.TestCase):
     def test_progress_language_and_status_follow_embedded_parent(self):
         progress = FastRunProgressDialog(self.parent)
         try:
+            self.assertFalse(progress.windowFlags() & QtCore.Qt.WindowContextHelpButtonHint)
             progress.set_phase("INFERENCING")
             self.assertEqual(progress.state_label.text(), "正在识别目标")
             progress.update_progress({

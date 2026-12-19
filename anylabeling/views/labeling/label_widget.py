@@ -2522,6 +2522,11 @@ class LabelingWidget(LabelDialog):
                     keypoints.append(candidate)
         return keypoints
 
+    def configure_embedded_ui(self, task):
+        self.menus.language.menuAction().setVisible(False)
+        self._embedded_task = task
+        self.label_instruction.setText(self.get_labeling_instruction())
+
     def get_labeling_instruction(self):
         text_mode = self.tr("Mode:")
         text_shortcuts = self.tr("Shortcuts:")
@@ -2533,14 +2538,19 @@ class LabelingWidget(LabelDialog):
         text_rectangle = self.tr("Rectangle")
         text_polygon = self.tr("Polygon")
         text_rotation = self.tr("Rotation")
+        task = getattr(self, "_embedded_task", None)
+        rectangle = f" {text_rectangle}(<b>R</b>),"
+        polygon = f" {text_polygon}(<b>P</b>),"
+        rotation = f" {text_rotation}(<b>O</b>),"
+        drawing = {"detect": rectangle, "obb": rotation}.get(
+            task, rectangle + polygon + rotation
+        )
         return (
             f"<b>{text_mode}</b> {self.canvas.get_mode()} | "
             f"<b>{text_shortcuts}</b>"
             f" {text_previous}(<b>A</b>),"
             f" {text_next}(<b>D</b>),"
-            f" {text_rectangle}(<b>R</b>),"
-            f" {text_polygon}(<b>P</b>),"
-            f" {text_rotation}(<b>O</b>),"
+            f"{drawing}"
             f" {text_chatbot}(<b>Ctrl+1</b>),"
             f" {text_vqa}(<b>Ctrl+2</b>),"
             f" {text_classifier}(<b>Ctrl+3</b>)"

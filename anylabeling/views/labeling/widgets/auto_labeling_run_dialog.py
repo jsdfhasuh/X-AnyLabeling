@@ -107,10 +107,30 @@ class _LocalizedRunView:
         return auto_labeling_text_v1(key, config=self._text_config, **values)
 
 
+def _model_summary_title(model_config, parameters):
+    # Legacy snapshots can contain a display title instead of the registration name.
+    internal = (
+        model_config.get("name")
+        or parameters.get("model_name")
+        or parameters["model_type"]
+    )
+    title = None
+    if model_config.get("history_model"):
+        title = model_config.get("model_list_label") or model_config.get(
+            "model_display_name"
+        )
+    title = title or model_config.get("display_name") or internal
+    return title, internal
+
+
 class _ModelNameLabel(QtWidgets.QLabel):
-    def set_model_name(self, name):
+    def set_model_name(self, name, internal=None):
         self._model_name = str(name)
-        self.setToolTip(self._model_name)
+        self.setTextFormat(QtCore.Qt.PlainText)
+        tooltip = self._model_name
+        if internal and internal != name:
+            tooltip += f"\n{internal}"
+        self.setToolTip(tooltip)
         self._update_text()
 
     def _update_text(self):
@@ -137,6 +157,7 @@ class ContinuousRunSetupDialog(_LocalizedRunView, QtWidgets.QDialog):
         parent=None,
     ):
         super().__init__(parent)
+        self.setWindowFlag(QtCore.Qt.WindowContextHelpButtonHint, False)
         self._text_config = getattr(parent, "_config", None)
         font = QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.GeneralFont)
         font.setPointSize(10)
@@ -228,7 +249,9 @@ class ContinuousRunSetupDialog(_LocalizedRunView, QtWidgets.QDialog):
         model_policy.setHorizontalPolicy(QtWidgets.QSizePolicy.Ignored)
         self.model_label.setSizePolicy(model_policy)
         if isinstance(model_summary, dict):
-            self.model_label.set_model_name(model_summary["model_name"])
+            self.model_label.set_model_name(
+                model_summary["model_name"], model_summary.get("internal_name")
+            )
             form.addRow(self.text("model_name"), self.model_label)
             for key, field in (("confidence", "confidence_threshold"),
                                ("overlap", "iou_threshold")):
@@ -386,6 +409,7 @@ class FastRunProgressDialog(_LocalizedRunView, QtWidgets.QDialog):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.setWindowFlag(QtCore.Qt.WindowContextHelpButtonHint, False)
         self._text_config = getattr(parent, "_config", None)
         font = QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.GeneralFont)
         font.setPointSize(10)
@@ -818,11 +842,12 @@ class FastRunUiSession(_LocalizedRunView, QtCore.QObject):
         if "ranges" in preview and not preview["workset_total"]:
             self.labeling_widget.status(self.text("no_eligible_images"))
             return None
-        model_name = parameters.get("model_name") or parameters["model_type"]
+        model_name, internal_name = _model_summary_title(model_config, parameters)
         conf = parameters.get("confidence_threshold")
         iou = parameters.get("iou_threshold")
         model_summary = {
             "model_name": model_name,
+            "internal_name": internal_name,
             "confidence_threshold": conf,
             "iou_threshold": iou,
         }
