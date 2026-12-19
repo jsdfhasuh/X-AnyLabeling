@@ -854,6 +854,7 @@ class ContinuousAutoLabelingController(QtCore.QObject):
         standalone_output_dir=None,
         context_replacer=None,
         pose_config=None,
+        embedded_shape_validator=None,
         presentation_adapter=None,
         presentation_timer=None,
         monotonic_ns=None,
@@ -870,6 +871,7 @@ class ContinuousAutoLabelingController(QtCore.QObject):
         self.standalone_output_dir = standalone_output_dir
         self.context_replacer = context_replacer
         self.pose_config = copy.deepcopy(pose_config)
+        self.embedded_shape_validator = embedded_shape_validator
         self.presentation_adapter = presentation_adapter
         self.presentation_token = str(uuid.uuid4())
         self._presentation_timer = presentation_timer or _QtPresentationTimer(
@@ -1396,6 +1398,7 @@ class ContinuousAutoLabelingController(QtCore.QObject):
                 pose_config=self.pose_config,
                 allowed_root=allowed_root,
                 event_sink=self.event_sink,
+                embedded_shape_validator=self.embedded_shape_validator,
                 project_id=(
                     self.host_context.project_id
                     if self.host_context is not None

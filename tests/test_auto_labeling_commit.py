@@ -774,6 +774,26 @@ class CommitProtocolAndRecoveryTests(unittest.TestCase):
             return []
         return [shape["label"] for shape in resolution.document["shapes"]]
 
+    def test_legacy_batch_validates_composed_document_before_any_commit_intent(self):
+        _write_json(self.label_path, self.initial_document)
+        store = self._store()
+        before = store.read_item("image-a")
+        original = self.label_path.read_bytes()
+        self.outcome = _prediction([_shape("bad", shape_type="point")], False)
+        def validate(document, width, height):
+            self.assertEqual((width, height), (8, 6))
+            if any(s["shape_type"] != "rectangle" for s in document["shapes"]):
+                raise ValueError("Detect requires rectangle")
+        with self.assertRaisesRegex(ValueError, "Detect requires rectangle"):
+            self._commit(store, embedded_shape_validator=validate)
+        self.assertEqual(store.read_item("image-a"), before)
+        self.assertEqual(self.label_path.read_bytes(), original)
+        self.outcome = _prediction([_shape("corrected")], False)
+        result = self._commit(store, embedded_shape_validator=validate)
+        self.assertEqual(result.composition.action, "write")
+        self.assertEqual(self._labels(), ["corrected"])
+        self.assertEqual(store.read_item("image-a")["staged_commit_status"], "committed")
+
     def test_commit_intent_and_atomic_checkpoint_fields_are_exact(self):
         _write_json(self.label_path, self.initial_document)
         store = self._store("after_intent_before_label_write")

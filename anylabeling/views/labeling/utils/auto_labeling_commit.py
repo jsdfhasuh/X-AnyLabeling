@@ -1198,6 +1198,7 @@ def commit_label_for_image_v1(
     source_image_digest=None,
     annotation_item_store=None,
     model_fingerprint=None,
+    embedded_shape_validator=None,
 ):
     """Run the sole image intent -> label -> checkpoint transaction."""
 
@@ -1265,6 +1266,8 @@ def commit_label_for_image_v1(
         "intended_semantic_digest": composition.semantic_digest,
         "phase": "prepared",
     }
+    if embedded_shape_validator is not None:
+        embedded_shape_validator(composition.document, image_width, image_height)
     validate = getattr(event_sink, "validate_document", None)
     if validate:
         validate(image_id, composition.document)

@@ -2525,6 +2525,8 @@ class LabelingWidget(LabelDialog):
     def configure_embedded_ui(self, task):
         self.menus.language.menuAction().setVisible(False)
         self._embedded_task = task
+        if getattr(self, "actions", None) is not None:
+            LabelingWidget._limit_project_drawing_actions(self)
         self.label_instruction.setText(self.get_labeling_instruction())
 
     def get_labeling_instruction(self):
@@ -3216,7 +3218,7 @@ class LabelingWidget(LabelDialog):
 
     def _project_box_type(self):
         task = getattr(getattr(self, "auto_labeling_host_context", None), "_task", "")
-        return {"obb": "rotation", "detect": "rectangle"}.get(task)
+        return {"obb": "rotation", "detect": "rectangle"}.get(task or getattr(self, "_embedded_task", ""))
 
     def _limit_project_drawing_actions(self):
         expected = LabelingWidget._project_box_type(self)
@@ -4346,21 +4348,21 @@ class LabelingWidget(LabelDialog):
             if osp.dirname(filename) and not osp.exists(osp.dirname(filename)):
                 os.makedirs(osp.dirname(filename))
 
+            def before_write(document, current):
+                validate = getattr(self, "embedded_shape_validator", None)
+                if validate is not None:
+                    validate(document, payload["image_width"], payload["image_height"])
+                return self.annotation_commit_bridge.prepare_saved_label(
+                    writer_kind, self.filename, filename, document, current,
+                )
+
             with self.annotation_commit_bridge.persistence_scope():
                 label_file.save(
                     **payload,
                     pre_document_digest=(
                         self.annotation_commit_bridge.pre_document_digest(filename)
                     ),
-                    before_write=lambda document, current: (
-                        self.annotation_commit_bridge.prepare_saved_label(
-                            writer_kind,
-                            self.filename,
-                            filename,
-                            document,
-                            current,
-                        )
-                    ),
+                    before_write=before_write,
                 )
                 self.label_file = label_file
                 self.annotation_commit_bridge.publish_saved_label(

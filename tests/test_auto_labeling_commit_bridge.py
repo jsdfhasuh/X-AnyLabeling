@@ -285,6 +285,37 @@ class AnnotationCommitBridgeTests(unittest.TestCase):
         )
         return save_action
 
+    def test_legacy_embedded_manual_and_auto_reject_then_save_correct_box(self):
+        for writer in ("MANUAL_SAVE", "AUTO_SAVE"):
+            with self.subTest(writer=writer):
+                _write(self.label_path, _document())
+                self._configure_save_surface(auto_save=writer == "AUTO_SAVE")
+                self.widget._standalone_auto_labeling_audit_client = None
+                self.bridge.record_loaded_label(self.label_path)
+                self.widget.dirty = True
+                geometry = {"kind": "rectangle"}
+                def validate(document, width, height):
+                    self.assertEqual((width, height), (8, 6))
+                    if document["shapes"][0]["shape_type"] != "rotation":
+                        raise ValueError("OBB requires rotation")
+                self.widget.embedded_shape_validator = mock.Mock(side_effect=validate)
+                shape = SimpleNamespace(label="part", to_dict=lambda: {
+                    "label": "part", "shape_type": geometry["kind"],
+                    "points": [[1, 1], [6, 1], [6, 5], [1, 5]], "flags": {},
+                })
+                self.widget.label_list = [SimpleNamespace(shape=lambda: shape)]
+                original = self.label_path.read_bytes()
+                self.assertFalse(self.widget.save_labels(str(self.label_path), writer))
+                self.assertEqual(self.label_path.read_bytes(), original)
+                self.assertTrue(self.widget.dirty)
+                self.assertFalse(self.widget.auto_labeling_commit_blocked)
+                self.assertIsNone(self.bridge.pending_commit)
+                geometry["kind"] = "rotation"
+                self.assertTrue(self.widget.save_labels(str(self.label_path), writer))
+                document = json.loads(self.label_path.read_bytes())
+                self.assertEqual(document["shapes"][0]["shape_type"], "rotation")
+                self.assertEqual(self.widget.embedded_shape_validator.call_count, 2)
+
     def test_scope_acquire_failure_does_not_write_or_clear_dirty(self):
         for error in (RuntimeError("scope busy"), PermissionError("denied")):
             with self.subTest(error=error):

@@ -760,6 +760,7 @@ class FastRunUiSession(QtCore.QObject):
                 standalone_output_dir=self.labeling_widget.output_dir,
                 context_replacer=self._replace_context,
                 pose_config=getattr(self.labeling_widget, "pose_config", None),
+                embedded_shape_validator=getattr(self.labeling_widget, "embedded_shape_validator", None),
                 presentation_adapter=self.presenter,
             )
             self.progress = self.progress_dialog_class(self.labeling_widget)
