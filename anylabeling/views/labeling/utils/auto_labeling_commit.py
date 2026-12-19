@@ -1265,6 +1265,9 @@ def commit_label_for_image_v1(
         "intended_semantic_digest": composition.semantic_digest,
         "phase": "prepared",
     }
+    validate = getattr(event_sink, "validate_document", None)
+    if validate:
+        validate(image_id, composition.document)
     _fault(store, "before_intent")
     event, v2_sink = _prepare_v2_commit_event(
         event_sink=event_sink,

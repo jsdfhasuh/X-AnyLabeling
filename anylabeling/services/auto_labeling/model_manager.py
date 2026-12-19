@@ -257,6 +257,16 @@ class ModelManager(QObject):
                     model_config["config_file"] = os.path.normpath(
                         os.path.abspath(config_file)
                     )
+            if model.get("project_onnx_path"):
+                model_config["model_path"] = model["project_onnx_path"]
+            if model.get("history_type"):
+                model_config["type"] = model["history_type"]
+            if model.get("history_classes"):
+                model_config["classes"] = list(model["history_classes"])
+            if model.get("history_type") or model.get("history_classes"):
+                model_config["runtime_annotation_mapping"] = {
+                    "type": model_config["type"], "classes": model_config.get("classes", []),
+                }
             is_custom = model.get("is_custom_model", False)
             model_config["is_custom_model"] = is_custom
             model_config.pop("verified_onnx", None)
@@ -873,7 +883,7 @@ class ModelManager(QObject):
                     f"❌ Error in loading model: {model_config['type']} with error: {str(e)}"
                 )
                 return
-        elif model_config["type"] == "yolo11_obb":
+        elif model_config["type"] in {"yolo11_obb", "yolo12_obb", "yolo26_obb"}:
             from .yolo11_obb import YOLO11_OBB
 
             try:

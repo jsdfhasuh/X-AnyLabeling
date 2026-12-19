@@ -550,6 +550,11 @@ class AutoLabelingWidget(QWidget):
                 config_path = model_dict.get("config_path", "")
                 if not os.path.isfile(config_path):
                     continue
+                # An old favorite may name another project's ONNX. Project
+                # entries are visible only when the current host registers them.
+                if (os.path.basename(config_path).casefold() == "ailabeling.yaml"
+                        and os.path.basename(os.path.dirname(os.path.dirname(config_path))).casefold() == "ai_labeling_models"):
+                    continue
                 if (
                     model_config_path_key(config_path) in registered_paths
                     or model_name.removeprefix("_custom_").casefold()

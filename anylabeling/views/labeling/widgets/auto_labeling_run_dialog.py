@@ -102,9 +102,8 @@ def _candidate_counts(summary, selection):
     return count, existing
 
 
-class _LocalizedRunView:
-    def text(self, key, **values):
-        return auto_labeling_text_v1(key, config=self._text_config, **values)
+def _run_view_text(self, key, **values):
+    return auto_labeling_text_v1(key, config=self._text_config, **values)
 
 
 def _model_summary_title(model_config, parameters):
@@ -144,8 +143,10 @@ class _ModelNameLabel(QtWidgets.QLabel):
         self._update_text()
 
 
-class ContinuousRunSetupDialog(_LocalizedRunView, QtWidgets.QDialog):
+class ContinuousRunSetupDialog(QtWidgets.QDialog):
     """Collect the unified Fast or Visible sequence options."""
+
+    text = _run_view_text
 
     def __init__(
         self,
@@ -379,7 +380,9 @@ class FastRunSetupDialog(ContinuousRunSetupDialog):
         return values
 
 
-class FastRunProgressDialog(_LocalizedRunView, QtWidgets.QDialog):
+class FastRunProgressDialog(QtWidgets.QDialog):
+    text = _run_view_text
+
     pause_requested = QtCore.pyqtSignal()
     resume_requested = QtCore.pyqtSignal()
     stop_requested = QtCore.pyqtSignal()
@@ -711,8 +714,10 @@ class FastRunProgressDialog(_LocalizedRunView, QtWidgets.QDialog):
         event.ignore()
 
 
-class FastRunUiSession(_LocalizedRunView, QtCore.QObject):
+class FastRunUiSession(QtCore.QObject):
     """Own one unified Fast/Visible lifecycle for a labeling widget."""
+
+    text = _run_view_text
 
     setup_dialog_class = ContinuousRunSetupDialog
     progress_dialog_class = FastRunProgressDialog

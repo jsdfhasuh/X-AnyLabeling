@@ -4,6 +4,7 @@ import copy
 import hashlib
 import importlib.resources as pkg_resources
 import math
+import json
 import os
 import re
 from dataclasses import dataclass
@@ -292,7 +293,8 @@ _YOLO_DETECT_SEQUENCE_TYPES = frozenset(
     }
 )
 _YOLO_POSE_SEQUENCE_TYPES = frozenset({"yolov8_pose", "yolo11_pose"})
-_YOLO_FAST_TYPES = _YOLO_DETECT_SEQUENCE_TYPES | _YOLO_POSE_SEQUENCE_TYPES
+_YOLO_OBB_SEQUENCE_TYPES = frozenset({"yolov8_obb", "yolo11_obb", "yolo12_obb", "yolo26_obb"})
+_YOLO_FAST_TYPES = _YOLO_DETECT_SEQUENCE_TYPES | _YOLO_POSE_SEQUENCE_TYPES | _YOLO_OBB_SEQUENCE_TYPES
 
 _INTERACTIVE_SAM_TYPES = frozenset(
     {
@@ -474,12 +476,16 @@ def build_model_fingerprint_v1(model_config, artifact_resolver=None):
         raise ModelFingerprintError(
             "model_fingerprint_unavailable", "artifacts"
         )
+    config_bytes = _config_content(model_config)
+    mapping = model_config.get("runtime_annotation_mapping")
+    if mapping is not None:
+        config_bytes += b"\0" + json.dumps(
+            mapping, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
     return {
         "fingerprint_schema_version": 1,
         "model_type": model_config["type"],
-        "config_digest": hashlib.sha256(
-            _config_content(model_config)
-        ).hexdigest(),
+        "config_digest": hashlib.sha256(config_bytes).hexdigest(),
         "artifact_digests": artifacts,
         "remote_endpoint_identity": None,
         "adapter_version": capabilities.adapter_version,

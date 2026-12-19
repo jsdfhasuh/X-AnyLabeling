@@ -2731,6 +2731,7 @@ class LabelingWidget(LabelDialog):
         self.actions.digit_shortcut_7.setEnabled(True)
         self.actions.digit_shortcut_8.setEnabled(True)
         self.actions.digit_shortcut_9.setEnabled(True)
+        self._limit_project_drawing_actions()
 
         self.update_progress_title()
 
@@ -2753,6 +2754,8 @@ class LabelingWidget(LabelDialog):
         for action in self.actions.on_load_active:
             action.setEnabled(value)
         self._sync_pose_action_state()
+        if value:
+            self._limit_project_drawing_actions()
 
         if value and self.file_list_widget.count() > 0:
             self.actions.shape_manager.setEnabled(True)
@@ -3211,9 +3214,36 @@ class LabelingWidget(LabelDialog):
         self.digit_to_label = label
         self.toggle_draw_mode(edit=False, create_mode=create_mode)
 
+    def _project_box_type(self):
+        task = getattr(getattr(self, "auto_labeling_host_context", None), "_task", "")
+        return {"obb": "rotation", "detect": "rectangle"}.get(task)
+
+    def _limit_project_drawing_actions(self):
+        expected = LabelingWidget._project_box_type(self)
+        if expected:
+            for mode, action in (
+                ("polygon", self.actions.create_mode), ("rectangle", self.actions.create_rectangle_mode),
+                ("rotation", self.actions.create_rotation_mode), ("circle", self.actions.create_circle_mode),
+                ("line", self.actions.create_line_mode), ("point", self.actions.create_point_mode),
+                ("linestrip", self.actions.create_line_strip_mode),
+            ):
+                if mode != expected:
+                    action.setEnabled(False)
+
+    def _admit_project_shapes(self, shapes):
+        expected = LabelingWidget._project_box_type(self)
+        if expected and any(shape.shape_type != expected for shape in shapes):
+            self.status("当前图片需要" + ("旋转框" if expected == "rotation" else "水平框"))
+            return False
+        return True
+
     def toggle_draw_mode(
         self, edit=True, create_mode="rectangle", disable_auto_labeling=True
     ):
+        expected = LabelingWidget._project_box_type(self)
+        if not edit and expected and create_mode != expected:
+            self.status("当前工程仅支持" + ("旋转框" if expected == "rotation" else "水平框"))
+            return
         keep_pose_mode = (
             not edit
             and create_mode == "rectangle"
@@ -3314,6 +3344,7 @@ class LabelingWidget(LabelDialog):
                 self.actions.create_line_strip_mode.setEnabled(True)
             else:
                 raise ValueError(f"Unsupported create_mode: {create_mode}")
+        self._limit_project_drawing_actions()
         self.actions.edit_mode.setEnabled(not edit)
         self.label_instruction.setText(self.get_labeling_instruction())
 
@@ -4399,10 +4430,11 @@ class LabelingWidget(LabelDialog):
                     self.tr("Error decoding shapes: %s") % str(e),
                 )
                 return
-            self.load_shapes(shapes, replace=False)
         else:
-            self.load_shapes(self._copied_shapes, replace=False)
-        self.set_dirty()
+            shapes = self._copied_shapes
+        if self._admit_project_shapes(shapes):
+            self.load_shapes(shapes, replace=False)
+            self.set_dirty()
 
     def toggle_system_clipboard(self, system_clipboard):
         self._config["system_clipboard"] = system_clipboard
@@ -5298,6 +5330,7 @@ class LabelingWidget(LabelDialog):
         if (
             inherit
             and self.no_shape()
+            and LabelingWidget._admit_project_shapes(self, prev_shapes)
             and (_prepared is None or _prepared.draft is None)
             and not (display and (
                 display["status"] == "confirmed_empty"
@@ -6799,6 +6832,17 @@ class LabelingWidget(LabelDialog):
         if not self.image or not self.image_path:
             return
 
+        if not LabelingWidget._admit_project_shapes(self, auto_labeling_result.shapes):
+            return
+        context = getattr(self, "auto_labeling_host_context", None)
+        target = getattr(getattr(self, "annotation_commit_bridge", None), "loaded_save_target", None)
+        validate = getattr(getattr(context, "annotation_commit_sink", None), "validate_document", None)
+        if target and validate:
+            try:
+                validate(target["image_id"], {"shapes": [s.to_dict() for s in auto_labeling_result.shapes]})
+            except (OSError, ValueError) as exc:
+                self.status(f"未应用模型结果：{exc}")
+                return
         with self.empty_annotation_controller.defer_status_refresh():
             # Clear existing shapes
             if auto_labeling_result.replace:

@@ -287,12 +287,8 @@ class PredictionRunner(QtCore.QObject):
 
     @QtCore.pyqtSlot()
     def _on_thread_finished(self):
-        worker = self._worker
-        if worker is not None:
-            try:
-                self._execute_requested.disconnect(worker.execute)
-            except (TypeError, RuntimeError):
-                pass
+        # QThread.finished schedules deletion in the worker's thread. Qt removes
+        # its signal connections; dereferencing that receiver here can race deletion.
         thread = self.worker_thread
         self._worker = None
         self.worker_thread = None

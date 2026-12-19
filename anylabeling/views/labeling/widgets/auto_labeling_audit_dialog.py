@@ -671,167 +671,172 @@ def _build_audit_controls(view, *, inline_review=False):
     view.set_busy(False)
 
 
-class _AuditView:
-    def text(self, key, **values):
-        return review_text_v1(key, self._review_config, **values)
+def _audit_view_for(qt_type):
+    # PyQt 5.15.9's SIP bindings crash on Python 3.12 when a QObject
+    # subclass also inherits a plain Python mixin. Keep each real Qt base.
+    class AuditView(qt_type):
+        def text(self, key, **values):
+            return review_text_v1(key, self._review_config, **values)
 
-    def set_busy(self, busy, finishing=False, stage=None):
-        self._busy = bool(busy)
-        for button in (
-            self.previous_button, self.next_button, self.needs_fix_button,
-            self.approve_button, self.defer_button,
-        ):
-            button.setEnabled(
-                not busy and self._has_item and not self._complete
-            )
-        if not getattr(self, "_can_decide", True):
-            self.approve_button.setEnabled(False)
-            self.needs_fix_button.setEnabled(False)
-        if self.queue is not None:
-            self.queue.setEnabled(not busy and not finishing)
+        def set_busy(self, busy, finishing=False, stage=None):
+            self._busy = bool(busy)
             for button in (
                 self.previous_button, self.next_button, self.needs_fix_button,
-                self.approve_button, self.defer_button, self.batch_button,
+                self.approve_button, self.defer_button,
             ):
-                button.setVisible(not self._complete)
-            if self._dirty:
+                button.setEnabled(
+                    not busy and self._has_item and not self._complete
+                )
+            if not getattr(self, "_can_decide", True):
+                self.approve_button.setEnabled(False)
                 self.needs_fix_button.setEnabled(False)
-            if self.queue.model().rowCount() < 2:
-                self.next_button.setEnabled(False)
-                self.defer_button.setEnabled(False)
-        self.batch_button.setEnabled(
-            not busy and not finishing and self._has_item and not self._complete
-            and (self.queue is None or not self._dirty)
-        )
-        self.cancel_batch_button.setVisible(busy and stage == "batch_approve")
-        self.cancel_batch_button.setEnabled(not finishing)
-        self.reload_button.setEnabled(not busy and not finishing)
-        self.recover_button.setEnabled(not busy and not finishing)
-        self.finish_button.setEnabled(not finishing)
-        self.activity_bar.setVisible(bool(busy))
-        self.activity_label.setVisible(bool(busy))
-        self.activity_bar.setRange(0, 0)
-        if busy:
-            self.activity_label.setText(
-                self.text("finishing" if finishing else (stage or "load"))
+            if self.queue is not None:
+                self.queue.setEnabled(not busy and not finishing)
+                for button in (
+                    self.previous_button, self.next_button, self.needs_fix_button,
+                    self.approve_button, self.defer_button, self.batch_button,
+                ):
+                    button.setVisible(not self._complete)
+                if self._dirty:
+                    self.needs_fix_button.setEnabled(False)
+                if self.queue.model().rowCount() < 2:
+                    self.next_button.setEnabled(False)
+                    self.defer_button.setEnabled(False)
+            self.batch_button.setEnabled(
+                not busy and not finishing and self._has_item and not self._complete
+                and (self.queue is None or not self._dirty)
             )
+            self.cancel_batch_button.setVisible(busy and stage == "batch_approve")
+            self.cancel_batch_button.setEnabled(not finishing)
+            self.reload_button.setEnabled(not busy and not finishing)
+            self.recover_button.setEnabled(not busy and not finishing)
+            self.finish_button.setEnabled(not finishing)
+            self.activity_bar.setVisible(bool(busy))
+            self.activity_label.setVisible(bool(busy))
+            self.activity_bar.setRange(0, 0)
+            if busy:
+                self.activity_label.setText(
+                    self.text("finishing" if finishing else (stage or "load"))
+                )
 
-    def set_item(self, item, dirty, *, clear_error=True, can_decide=True):
-        self._has_item = True
-        self._can_decide = can_decide
-        self._dirty = dirty
-        self._complete = False
-        for control in (
-            self.identity_label, self.status_label, self.detail_label,
-            self.details_button,
-        ):
-            control.show()
-        self.identity_label.set_filename(item["filename"])
-        self.status_label.setText(self.text(_status_key(item)))
-        self.status_label.setVisible(self.queue is None)
-        saved = (
-            "source_saved"
-            if item.get("source_commit_status") == "committed"
-            else "saved"
-            if item.get("staged_commit_status") == "committed"
-            else "not_saved"
-        )
-        count = item.get("target_count")
-        objects = (
-            self.text("count_unknown") if count is None
-            else self.text("no_targets") if count == 0
-            else self.text("targets", count=count)
-        )
-        separator = "  ·  " if self.queue is not None else "\n"
-        self.detail_label.setText(
-            self.text("dirty" if dirty else saved) + separator + objects
-        )
-        self.approve_button.setText(
-            self.text("save_confirm" if dirty else "confirm")
-        )
-        if clear_error or self.error_label.isHidden():
-            self.technical_details.setPlainText(
-                "\n".join(f"{key}: {item.get(key)}" for key in (
-                    "image_id", "item_revision", "audit_scope",
-                    "staged_commit_status", "source_commit_status",
-                    "canonical_label_path",
-                ))
+        def set_item(self, item, dirty, *, clear_error=True, can_decide=True):
+            self._has_item = True
+            self._can_decide = can_decide
+            self._dirty = dirty
+            self._complete = False
+            for control in (
+                self.identity_label, self.status_label, self.detail_label,
+                self.details_button,
+            ):
+                control.show()
+            self.identity_label.set_filename(item["filename"])
+            self.status_label.setText(self.text(_status_key(item)))
+            self.status_label.setVisible(self.queue is None)
+            saved = (
+                "source_saved"
+                if item.get("source_commit_status") == "committed"
+                else "saved"
+                if item.get("staged_commit_status") == "committed"
+                else "not_saved"
             )
-        if clear_error:
-            self.error_label.hide()
-            self.reload_button.hide()
-            self.recover_button.hide()
-        self.set_busy(self._busy)
+            count = item.get("target_count")
+            objects = (
+                self.text("count_unknown") if count is None
+                else self.text("no_targets") if count == 0
+                else self.text("targets", count=count)
+            )
+            separator = "  ·  " if self.queue is not None else "\n"
+            self.detail_label.setText(
+                self.text("dirty" if dirty else saved) + separator + objects
+            )
+            self.approve_button.setText(
+                self.text("save_confirm" if dirty else "confirm")
+            )
+            if clear_error or self.error_label.isHidden():
+                self.technical_details.setPlainText(
+                    "\n".join(f"{key}: {item.get(key)}" for key in (
+                        "image_id", "item_revision", "audit_scope",
+                        "staged_commit_status", "source_commit_status",
+                        "canonical_label_path",
+                    ))
+                )
+            if clear_error:
+                self.error_label.hide()
+                self.reload_button.hide()
+                self.recover_button.hide()
+            self.set_busy(self._busy)
 
-    def set_position(self, index, total):
-        self.position_label.show()
-        self.position_label.setText(
-            self.text("position", index=index, total=total)
-        )
-        self.previous_button.setEnabled(not self._busy and index > 1)
+        def set_position(self, index, total):
+            self.position_label.show()
+            self.position_label.setText(
+                self.text("position", index=index, total=total)
+            )
+            self.previous_button.setEnabled(not self._busy and index > 1)
 
-    def set_summary(self, summary):
-        self.counts_label.show()
-        self.summary_detail_label.setVisible(self.queue is None)
-        pending = sum(summary.get(k, 0) for k in (
-            "pending", "needs_fix", "stale"
-        ))
-        approved = sum(summary.get(k, 0) for k in (
-            "staged_approved", "source_approved"
-        ))
-        self.counts_label.setText(
-            self.text("summary", pending=pending, approved=approved)
-        )
-        self.summary_detail_label.setText(self.text(
-            "summary_detail", needs_fix=summary.get("needs_fix", 0),
-            stale=summary.get("stale", 0),
-        ))
+        def set_summary(self, summary):
+            self.counts_label.show()
+            self.summary_detail_label.setVisible(self.queue is None)
+            pending = sum(summary.get(k, 0) for k in (
+                "pending", "needs_fix", "stale"
+            ))
+            approved = sum(summary.get(k, 0) for k in (
+                "staged_approved", "source_approved"
+            ))
+            self.counts_label.setText(
+                self.text("summary", pending=pending, approved=approved)
+            )
+            self.summary_detail_label.setText(self.text(
+                "summary_detail", needs_fix=summary.get("needs_fix", 0),
+                stale=summary.get("stale", 0),
+            ))
 
-    def set_complete(self, summary):
-        self._complete = True
-        if self.queue is not None:
-            self.identity_label.hide()
-        self.status_label.show()
-        self.detail_label.show()
-        self.status_label.setText(self.text("complete"))
-        remaining = sum(summary.get(k, 0) for k in (
-            "pending", "needs_fix", "stale"
-        ))
-        self.detail_label.setText(
-            self.text("remaining", count=remaining)
-            if remaining else self.text("all_done")
-        )
-        self.set_summary(summary)
-        self.set_busy(False)
+        def set_complete(self, summary):
+            self._complete = True
+            if self.queue is not None:
+                self.identity_label.hide()
+            self.status_label.show()
+            self.detail_label.show()
+            self.status_label.setText(self.text("complete"))
+            remaining = sum(summary.get(k, 0) for k in (
+                "pending", "needs_fix", "stale"
+            ))
+            self.detail_label.setText(
+                self.text("remaining", count=remaining)
+                if remaining else self.text("all_done")
+            )
+            self.set_summary(summary)
+            self.set_busy(False)
 
-    def set_error(self, exc, recovery_required=False, item_unavailable=False):
-        code = getattr(exc, "code", "")
-        key = (
-            "recovery_error" if recovery_required
-            else "load_error" if item_unavailable
-            else "save_error" if code == "audit_save_failed"
-            else "integrity_error" if "integrity" in code
-            else "error"
-        )
-        self.error_label.setText(self.text(key))
-        self.error_label.show()
-        self.details_button.show()
-        self.technical_details.appendPlainText(str(exc))
-        self.reload_button.setVisible(not recovery_required)
-        self.recover_button.setVisible(recovery_required)
+        def set_error(self, exc, recovery_required=False, item_unavailable=False):
+            code = getattr(exc, "code", "")
+            key = (
+                "recovery_error" if recovery_required
+                else "load_error" if item_unavailable
+                else "save_error" if code == "audit_save_failed"
+                else "integrity_error" if "integrity" in code
+                else "error"
+            )
+            self.error_label.setText(self.text(key))
+            self.error_label.show()
+            self.details_button.show()
+            self.technical_details.appendPlainText(str(exc))
+            self.reload_button.setVisible(not recovery_required)
+            self.recover_button.setVisible(recovery_required)
 
-    def allow_close(self):
-        self._allow_close = True
+        def allow_close(self):
+            self._allow_close = True
 
-    def closeEvent(self, event):
-        if self._allow_close:
-            super().closeEvent(event)
-            return
-        self.finish_requested.emit()
-        event.ignore()
+        def closeEvent(self, event):
+            if self._allow_close:
+                super().closeEvent(event)
+                return
+            self.finish_requested.emit()
+            event.ignore()
+
+    return AuditView
 
 
-class AutoLabelingAuditDialog(_AuditView, QtWidgets.QDialog):
+class AutoLabelingAuditDialog(_audit_view_for(QtWidgets.QDialog)):
     batch_requested = QtCore.pyqtSignal()
     batch_stop_requested = QtCore.pyqtSignal()
     approve_requested = QtCore.pyqtSignal()
@@ -855,7 +860,7 @@ class AutoLabelingAuditDialog(_AuditView, QtWidgets.QDialog):
         _build_audit_controls(self)
 
 
-class AutoLabelingAuditPanel(_AuditView, QtWidgets.QWidget):
+class AutoLabelingAuditPanel(_audit_view_for(QtWidgets.QWidget)):
     """Embedded review controls for the labeling sidebar."""
 
     approve_requested = QtCore.pyqtSignal()

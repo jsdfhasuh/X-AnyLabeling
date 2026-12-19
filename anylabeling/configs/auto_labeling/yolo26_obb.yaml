@@ -1,0 +1,8 @@
+type: yolo26_obb
+name: yolo26_obb-custom
+display_name: yolo26_obb (本地 ONNX)
+provider: custom
+model_path: ""
+conf_threshold: 0.25
+iou_threshold: 0.45
+classes: []
