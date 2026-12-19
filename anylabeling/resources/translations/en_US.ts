@@ -5496,6 +5496,34 @@ Original images backed up to:
 <context>
     <name>AutoLabelingReview</name>
     <message>
+        <source>Images to check</source>
+        <translation>Images to check</translation>
+    </message>
+    <message>
+        <source>Earlier labels</source>
+        <translation>Earlier labels</translation>
+    </message>
+    <message>
+        <source>Current session</source>
+        <translation>Current session</translation>
+    </message>
+    <message>
+        <source>Return to labeling</source>
+        <translation>Return to labeling</translation>
+    </message>
+    <message>
+        <source>Skip</source>
+        <translation>Skip</translation>
+    </message>
+    <message>
+        <source>Save and confirm</source>
+        <translation>Save and confirm</translation>
+    </message>
+    <message>
+        <source>Finish the current edit or operation before checking labels.</source>
+        <translation>Finish the current edit or operation before checking labels.</translation>
+    </message>
+    <message>
         <source>Batch confirm...</source>
         <translation>Batch confirm...</translation>
     </message>

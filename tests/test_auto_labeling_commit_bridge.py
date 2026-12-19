@@ -196,8 +196,9 @@ class AnnotationCommitBridgeTests(unittest.TestCase):
                 )
                 self.assertEqual(
                     [call[0] for call in sink.method_calls],
-                    ["prepare", "checkpoint"],
+                    ["validate_document", "prepare", "checkpoint"],
                 )
+                sink.validate_document.assert_called_once_with("image-a", document)
                 event = sink.prepare.call_args.args[0]
                 self.assertEqual(event["event_schema_version"], 2)
                 self.assertEqual(event["writer"], writer)
@@ -217,6 +218,22 @@ class AnnotationCommitBridgeTests(unittest.TestCase):
         self.assertEqual(
             sink.prepare.call_args.args[0]["writer"], "DELETE_LABEL"
         )
+
+    def test_v2_rejected_document_never_prepares_or_changes_original(self):
+        original = self.label_path.read_bytes()
+        for writer in ("MANUAL_SAVE", "AUTO_SAVE"):
+            with self.subTest(writer=writer):
+                bridge, sink = self._v2_bridge()
+                document = _document("invalid project geometry")
+                document["shapes"] = [{"shape_type": "polygon", "points": [[0, 0], [6, 0], [4, 4]]}]
+                sink.validate_document.side_effect = ValueError("wrong project shape")
+                with self.assertRaisesRegex(ValueError, "wrong project shape"):
+                    bridge.prepare_saved_label(
+                        writer, self.image_path, self.label_path, document,
+                        resolve_existing_label(self.label_path),
+                    )
+                self.assertEqual(sink.method_calls, [mock.call.validate_document("image-a", document)])
+                self.assertEqual(self.label_path.read_bytes(), original)
 
     def _configure_save_surface(self, *, auto_save=False):
         save_action = SimpleNamespace(setEnabled=mock.Mock())
@@ -413,9 +430,10 @@ class AnnotationCommitBridgeTests(unittest.TestCase):
                 )
                 self.assertEqual(
                     [call[0] for call in sink.method_calls],
-                    ["prepare", "checkpoint"],
+                    ["validate_document", "prepare", "checkpoint"],
                 )
                 saved = json.loads(label_path.read_text(encoding="utf-8"))
+                sink.validate_document.assert_called_once_with("image-a", saved)
                 self.assertEqual(saved["imagePath"], "image.png")
                 self.assertNotIn("..", saved["imagePath"])
                 self.assertFalse(os.path.isabs(saved["imagePath"]))

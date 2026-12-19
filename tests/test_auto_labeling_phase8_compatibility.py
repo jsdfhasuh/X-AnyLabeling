@@ -300,7 +300,10 @@ class Phase8ConfigTranslationAndDocsTests(unittest.TestCase):
                 for m in context.findall("message")
             }
             self.assertEqual(set(REVIEW_TEXT_V1.values()), set(messages))
+            catalog = QtCore.QTranslator()
+            self.assertTrue(catalog.load(str(translations / f"{language}.qm")))
             for key, source in REVIEW_TEXT_V1.items():
+                self.assertEqual(catalog.translate(REVIEW_TRANSLATION_CONTEXT_V1, source), messages[source])
                 self.assertEqual(
                     review_text_v1(key, {"review_language": language}, **values),
                     messages[source].format(**values),
