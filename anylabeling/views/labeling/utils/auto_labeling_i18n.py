@@ -32,9 +32,10 @@ REVIEW_TEXT_V1 = MappingProxyType(
         "batch_from_current": "Current image to end",
         "batch_count": "{count} images selected for confirmation",
         "batch_notice": (
-            "Confirm that the selected annotations are correct without "
-            "opening each image. Images marked for changes, deferred images, "
-            "and changed or unreadable files are excluded."
+            "This includes labels marked as changed. Confirm the selected "
+            "labels without opening each image. Images needing fixes, deferred "
+            "images, conflicts, and files that change again or cannot be read "
+            "will be skipped."
         ),
         "batch_confirm": "Confirm {count} images",
         "batch_cancel": "Cancel",

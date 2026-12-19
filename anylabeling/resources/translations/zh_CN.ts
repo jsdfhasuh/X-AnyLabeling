@@ -6832,8 +6832,8 @@ Original images backed up to:
         <translation>本次将确认 {count} 张图片</translation>
     </message>
     <message>
-        <source>Confirm that the selected annotations are correct without opening each image. Images marked for changes, deferred images, and changed or unreadable files are excluded.</source>
-        <translation>确认所选图片的标注均正确，不再逐张打开。已标记“需要修改”、已暂不处理，以及文件有变化或无法读取的图片将跳过。</translation>
+        <source>This includes labels marked as changed. Confirm the selected labels without opening each image. Images needing fixes, deferred images, conflicts, and files that change again or cannot be read will be skipped.</source>
+        <translation>批量确认也适用于“标注已变化”的图片，无需逐张打开。需要修改、已跳过、有冲突、文件再次变化或无法读取的图片将跳过。</translation>
     </message>
     <message>
         <source>Confirm {count} images</source>

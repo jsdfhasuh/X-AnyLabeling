@@ -49,6 +49,7 @@ class BatchWorkerTests(unittest.TestCase):
     def test_changed_revision_status_scope_or_fingerprint_skips_only_bad_item(self):
         for field, value in (
             ("item_revision", 99), ("review_status", "needs_fix"),
+            ("review_status", "stale"),
             ("audit_scope", "SOURCE"), ("review_semantic_digest", "changed"),
             ("review_image_digest", "changed"), ("integrity_error", "missing"),
         ):
@@ -179,6 +180,14 @@ class BatchUiTests(unittest.TestCase):
         self.assertIn("3 confirmed", self.session.dialog.batch_result_label.text())
         gui_thread = int(QtCore.QThread.currentThreadId())
         self.assertNotIn(gui_thread, self.client.call_thread_ids)
+
+    def test_batch_confirms_changed_labels_alongside_pending(self):
+        self.client.items["b"]["review_status"] = "stale"
+        self.client.items["b"]["audit_scope"] = "SOURCE"
+        self.session._choose_batch = lambda candidates: candidates
+        self.session.confirm_batch()
+        self.assertTrue(_wait_until(self.session.is_idle))
+        self.assertIn("3 confirmed", self.session.dialog.batch_result_label.text())
 
     def test_eligibility_excludes_deferred_needs_fix_errors_and_unpresented(self):
         self.session._deferred_ids.add("a")

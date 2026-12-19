@@ -16,6 +16,7 @@ from anylabeling.views.labeling.utils.auto_labeling_i18n import (
 
 
 _REVIEWABLE = {"pending", "needs_fix", "stale", "conflict"}
+_BATCH_CONFIRMABLE = {"pending", "stale"}
 _THUMBNAIL_SIZE = QtCore.QSize(60, 42)
 
 
@@ -300,8 +301,8 @@ class _StagedAuditOperationWorker(QtCore.QObject):
                 current = self.client.read_review_item(image_id)
                 self._raise_integrity_error(current)
                 if (
-                    expected["review_status"] != "pending"
-                    or current["review_status"] != "pending"
+                    expected["review_status"] not in _BATCH_CONFIRMABLE
+                    or current["review_status"] != expected["review_status"]
                     or current["item_revision"] != expected["item_revision"]
                     or current.get("audit_scope") != expected.get("audit_scope")
                 ):
@@ -315,7 +316,7 @@ class _StagedAuditOperationWorker(QtCore.QObject):
                     if not observed or refreshed.get(key) != observed:
                         raise StagedAuditError("audit_integrity_display_changed")
                 if (
-                    refreshed["review_status"] != "pending"
+                    refreshed["review_status"] != expected["review_status"]
                     or refreshed.get("audit_scope") != expected.get("audit_scope")
                     or refreshed["item_revision"] != expected["item_revision"]
                     or any(
@@ -1261,7 +1262,7 @@ class StagedAuditUiSession(QtCore.QObject):
             self.dialog.set_summary(self._summary)
             candidates = [
                 dict(item) for item in result["items"]
-                if item["review_status"] == "pending"
+                if item["review_status"] in _BATCH_CONFIRMABLE
                 and item["image_id"] not in self._deferred_ids
                 and not item.get("integrity_error")
                 and (item["image_id"] != self.current_image_id or self._item_presented)

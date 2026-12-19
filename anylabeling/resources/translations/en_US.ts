@@ -5548,8 +5548,8 @@ Original images backed up to:
         <translation>{count} images selected for confirmation</translation>
     </message>
     <message>
-        <source>Confirm that the selected annotations are correct without opening each image. Images marked for changes, deferred images, and changed or unreadable files are excluded.</source>
-        <translation>Confirm that the selected annotations are correct without opening each image. Images marked for changes, deferred images, and changed or unreadable files are excluded.</translation>
+        <source>This includes labels marked as changed. Confirm the selected labels without opening each image. Images needing fixes, deferred images, conflicts, and files that change again or cannot be read will be skipped.</source>
+        <translation>This includes labels marked as changed. Confirm the selected labels without opening each image. Images needing fixes, deferred images, conflicts, and files that change again or cannot be read will be skipped.</translation>
     </message>
     <message>
         <source>Confirm {count} images</source>
