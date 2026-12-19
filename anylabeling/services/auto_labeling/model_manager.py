@@ -843,7 +843,7 @@ class ModelManager(QObject):
                     f"❌ Error in loading model: {model_config['type']} with error: {str(e)}"
                 )
                 return
-        elif model_config["type"] == "yolo11_seg":
+        elif model_config["type"] in {"yolo11_seg", "yolo26_seg"}:
             from .yolo11_seg import YOLO11_Seg
 
             try:
@@ -923,7 +923,7 @@ class ModelManager(QObject):
                     f"❌ Error in loading model: {model_config['type']} with error: {str(e)}"
                 )
                 return
-        elif model_config["type"] == "yolo11_pose":
+        elif model_config["type"] in {"yolo11_pose", "yolo26_pose"}:
             from .yolo11_pose import YOLO11_Pose
 
             try:

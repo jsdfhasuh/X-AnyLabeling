@@ -3263,9 +3263,9 @@ class LabelingWidget(LabelDialog):
             self.clear_auto_labeling_marks()
             self.auto_labeling_widget.set_auto_labeling_mode(None)
 
-        self.set_text_editing(False)
-
         self.canvas.set_editing(edit)
+        if not edit:
+            self.set_text_editing(False)
         self.canvas.create_mode = create_mode
         if edit:
             self.actions.create_mode.setEnabled(True)
@@ -5170,6 +5170,7 @@ class LabelingWidget(LabelDialog):
             ):
                 inherit = False
             deletion.release_controls()
+        self.canvas.deselect_shape()
         self.reset_state(_for_load=_prepared is not None)
         self.canvas.setEnabled(False)
         if filename is None:
@@ -5202,11 +5203,6 @@ class LabelingWidget(LabelDialog):
             self.other_data = (
                 self.label_file.other_data if self.label_file else {}
             )
-            self.shape_text_edit.textChanged.disconnect()
-            self.shape_text_edit.setPlainText(
-                self.other_data.get("description", "")
-            )
-            self.shape_text_edit.textChanged.connect(self.shape_text_changed)
         elif QtCore.QFile.exists(label_file) and LabelFile.is_label_file(
             label_file
         ):
@@ -5232,11 +5228,6 @@ class LabelingWidget(LabelDialog):
                 self.label_file.image_path,
             )
             self.other_data = self.label_file.other_data
-            self.shape_text_edit.textChanged.disconnect()
-            self.shape_text_edit.setPlainText(
-                self.other_data.get("description", "")
-            )
-            self.shape_text_edit.textChanged.connect(self.shape_text_changed)
         else:
             self.image_data = LabelFile.load_image_file(filename)
             if self.image_data:
@@ -5406,6 +5397,7 @@ class LabelingWidget(LabelDialog):
 
         if _prepared is not None:
             self.annotation_save_controller.restore_loaded(_prepared.draft)
+        self.set_text_editing(True)
         if display is not None and not self.dirty:
             self.empty_annotation_controller.accept_checkpoint(
                 self.auto_labeling_host_context, self.filename, display
@@ -7113,33 +7105,18 @@ class LabelingWidget(LabelDialog):
 
     def set_text_editing(self, enable):
         """Set text editing."""
-        if enable:
-            # Enable text editing and set shape text from selected shape
-            if len(self.canvas.selected_shapes) == 1:
-                self.shape_text_label.setText(self.tr("Object Description"))
-                self.shape_text_edit.textChanged.disconnect()
-                self.shape_text_edit.setPlainText(
-                    self.canvas.selected_shapes[0].description
-                )
-                self.shape_text_edit.textChanged.connect(
-                    self.shape_text_changed
-                )
-            else:
-                self.shape_text_label.setText(self.tr("Image Description"))
-                self.shape_text_edit.textChanged.disconnect()
-                self.shape_text_edit.setPlainText(
-                    self.other_data.get("description", "")
-                )
-                self.shape_text_edit.textChanged.connect(
-                    self.shape_text_changed
-                )
-            self.shape_text_edit.setDisabled(False)
-        else:
-            self.shape_text_edit.setDisabled(True)
+        if not enable:
             self.shape_text_label.setText(self.tr("Description"))
-            self.shape_text_edit.textChanged.disconnect()
-            self.shape_text_edit.setPlainText("")
-            self.shape_text_edit.textChanged.connect(self.shape_text_changed)
+            description = ""
+        elif len(self.canvas.selected_shapes) == 1:
+            self.shape_text_label.setText(self.tr("Object Description"))
+            description = self.canvas.selected_shapes[0].description
+        else:
+            self.shape_text_label.setText(self.tr("Image Description"))
+            description = self.other_data.get("description")
+        with QtCore.QSignalBlocker(self.shape_text_edit):
+            self.shape_text_edit.setPlainText(description or "")
+        self.shape_text_edit.setEnabled(enable and self.annotation_edit_allowed)
         font = QtGui.QFont()
         font.setPointSize(10)
         self.shape_text_edit.setFont(font)

@@ -3,7 +3,6 @@ import cv2
 import traceback
 import numpy as np
 
-from typing import Dict
 from tokenizers import Tokenizer
 
 from PyQt5 import QtCore
@@ -22,6 +21,7 @@ from anylabeling.services.auto_labeling.utils import calculate_rotation_theta
 
 from .model import Model
 from .types import AutoLabelingResult
+from .utils.grounding import decode_phrases
 from .lru_cache import LRUCache
 from .utils.general import Args
 from .engines.build_onnx_engine import OnnxBaseModel
@@ -241,31 +241,10 @@ class GroundingSAM2(Model):
             logits_filt = logits_filt[filt_mask]  # num_filt, 256
             boxes_filt = boxes_filt[filt_mask]  # num_filt, 4
 
-            # get phrase
-            tokenlizer = self.net.tokenizer
-            tokenized_raw_results = tokenlizer.encode(caption)
-            tokenized = {
-                "input_ids": np.array(
-                    tokenized_raw_results.ids, dtype=np.int64
-                ),
-                "token_type_ids": np.array(
-                    tokenized_raw_results.type_ids, dtype=np.int64
-                ),
-                "attention_mask": np.array(
-                    tokenized_raw_results.attention_mask
-                ),
-            }
-            # build pred
-            pred_phrases = []
-            for logit in logits_filt:
-                posmap = logit > self.text_threshold
-                pred_phrase = self.get_phrases_from_posmap(
-                    posmap, tokenized, tokenlizer
-                )
-                if with_logits:
-                    pred_phrases.append([pred_phrase, logit.max()])
-                else:
-                    pred_phrases.append([pred_phrase, 1.0])
+            pred_phrases = decode_phrases(
+                self.net.tokenizer, caption, logits_filt,
+                self.text_threshold, with_logits,
+            )
         else:
             # TODO: Using token_spans.
             raise NotImplementedError
@@ -739,24 +718,6 @@ class GroundingSAM2(Model):
         except Exception as e:
             logger.error(f"Error loading tokenizer from fallback path: {e}")
             return None
-
-    @staticmethod
-    def get_phrases_from_posmap(
-        posmap: np.ndarray,
-        tokenized: Dict,
-        tokenizer,
-        left_idx: int = 0,
-        right_idx: int = 255,
-    ):
-        assert isinstance(posmap, np.ndarray), "posmap must be numpy.ndarray"
-        if posmap.ndim == 1:
-            posmap[0 : left_idx + 1] = False
-            posmap[right_idx:] = False
-            non_zero_idx = np.where(posmap)[0]
-            token_ids = [tokenized["input_ids"][i] for i in non_zero_idx]
-            return tokenizer.decode(token_ids)
-        else:
-            raise NotImplementedError("posmap must be 1-dim")
 
     @staticmethod
     def generate_masks_with_special_tokens_and_transfer_map(

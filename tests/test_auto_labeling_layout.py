@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -6,7 +7,7 @@ import unittest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt5 import QtWidgets
+from PyQt5 import QtGui, QtWidgets
 
 import anylabeling.config as anylabeling_config
 from anylabeling.config import get_config
@@ -45,6 +46,37 @@ class AutoLabelingLayoutTests(unittest.TestCase):
             anylabeling_config.get_work_directory(),
         )
         anylabeling_config.set_work_directory(directory.name)
+
+    def test_unlabeled_image_resets_caption_without_editing(self):
+        app, window, widget = _widget()
+        try:
+            root = Path(anylabeling_config.get_work_directory())
+            image = QtGui.QImage(80, 80, QtGui.QImage.Format_RGB32)
+            image.fill(0)
+            for name in ("a", "b"):
+                self.assertTrue(image.save(str(root / f"{name}.png")))
+            (root / "a.json").write_text(
+                json.dumps(dict(
+                    version="3.3.7", shapes=[], flags={}, imagePath="a.png",
+                    imageData=None, imageHeight=80, imageWidth=80,
+                    description="caption A",
+                )),
+                encoding="utf-8",
+            )
+            for name, expected in (("a", "caption A"), ("b", "")):
+                self.assertTrue(widget.load_file(str(root / f"{name}.png")))
+                app.processEvents()
+                self.assertEqual(widget.shape_text_edit.toPlainText(), expected)
+                self.assertTrue(widget.shape_text_edit.isEnabled())
+                self.assertFalse(widget.dirty)
+            self.assertNotIn("description", widget.other_data)
+            self.assertFalse((root / "b.json").exists())
+        finally:
+            widget.close()
+            window.close()
+            anylabeling_config.current_config_file = (
+                widget._test_previous_config_file
+            )
 
     def test_auto_labeling_widget_is_above_canvas_in_central_layout(self):
         _app_instance, main_window, widget = _widget()

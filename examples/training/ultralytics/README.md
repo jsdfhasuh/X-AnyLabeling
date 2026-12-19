@@ -33,6 +33,10 @@ uv pip install ultralytics --torch-backend=auto
 
 > **Note**: To select a specific CUDA backend (e.g., `cu121`), set `--torch-backend=cu121`. See the [`uv` PyTorch integration guide](https://docs.astral.sh/uv/guides/integration/pytorch/) for more details.
 
+> **License notice** — The optional training integration uses Ultralytics.
+> Review the [Ultralytics AGPL-3.0 license](https://github.com/ultralytics/ultralytics/blob/main/LICENSE)
+> before distributing the integration or offering it as a network service.
+
 3. **Clone the repository and install dependencies**
 
 ```bash

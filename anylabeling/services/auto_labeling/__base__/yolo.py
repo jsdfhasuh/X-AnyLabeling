@@ -1,3 +1,4 @@
+import ast
 import os
 import cv2
 import numpy as np
@@ -225,6 +226,7 @@ class YOLO(Model):
             "yolov8_seg_track",
             "yolo11_seg",
             "yolo11_seg_track",
+            "yolo26_seg",
         ]:
             self.task = "seg"
         elif self.model_type in [
@@ -242,6 +244,7 @@ class YOLO(Model):
             "yolov8_pose_track",
             "yolo11_pose",
             "yolo11_pose_track",
+            "yolo26_pose",
         ]:
             self.task = "pose"
             self.keypoint_name = {}
@@ -254,7 +257,7 @@ class YOLO(Model):
             self.classes = list(self.classes.keys())
             kpt_shape_str = self.net.get_metadata_info("kpt_shape")
             if kpt_shape_str and isinstance(kpt_shape_str, str):
-                self.kpt_shape = eval(kpt_shape_str)
+                self.kpt_shape = ast.literal_eval(kpt_shape_str)
             else:
                 self.kpt_shape = None
             if self.kpt_shape is None:
@@ -332,6 +335,25 @@ class YOLO(Model):
         blob = input_img / 255.0
         return blob
 
+    def _yolo26_rows(self, predictions, extra_columns):
+        # End-to-end heads already emit xyxy, confidence, class and task data.
+        raw = np.asarray(predictions)
+        if raw.ndim == 3 and raw.shape[0] == 1:
+            raw = raw[0]
+        if raw.ndim != 2 or raw.shape[1] != 6 + extra_columns:
+            raise ValueError(f"{self.model_type} 输出维度不匹配：{raw.shape}")
+        rows = raw[raw[:, 4] >= self.conf_thres]
+        ids = rows[:, 5]
+        if not np.isfinite(rows).all() or not (
+            (ids == np.floor(ids)) & (ids >= 0) & (ids < self.nc)
+        ).all():
+            raise ValueError(f"{self.model_type} 输出包含非法坐标或类别编号")
+        if self.filter_classes is not None:
+            rows = rows[np.isin(ids, self.filter_classes)]
+        if len(rows) > self.max_det:
+            rows = rows[np.argsort(-rows[:, 4])[: self.max_det]]
+        return rows
+
     def postprocess(self, preds):
         if self.model_type in [
             "yolov5",
@@ -358,6 +380,22 @@ class YOLO(Model):
                 max_det=self.max_det,
                 nc=self.nc,
             )
+        elif self.model_type == "yolo26_seg":
+            if len(preds) != 2:
+                raise ValueError("YOLO26 分割需要检测输出和掩码原型")
+            proto = np.asarray(preds[1])
+            if proto.ndim == 3:
+                proto = proto[None]
+            if proto.ndim != 4 or proto.shape[0] != 1:
+                raise ValueError(f"YOLO26 分割掩码维度不匹配：{proto.shape}")
+            p = [self._yolo26_rows(preds[0], proto.shape[1])]
+        elif self.model_type == "yolo26_pose":
+            count, dims = self.kpt_shape
+            if dims not in (2, 3) or count != max(
+                len(names) for names in self.keypoint_name.values()
+            ):
+                raise ValueError("YOLO26 姿态关键点与模型配置不匹配")
+            p = [self._yolo26_rows(preds[0], count * dims)]
         elif self.model_type == "yolo26_obb":
             # End-to-end OBB exports return decoded rows: xywh, score, id, radians.
             raw = np.asarray(preds[0])
@@ -423,7 +461,8 @@ class YOLO(Model):
         masks, keypoints = None, None
         img_shape = (self.img_height, self.img_width)
         if self.task == "seg":
-            proto = preds[1][-1] if len(preds[1]) == 3 else preds[1]
+            if self.model_type != "yolo26_seg":
+                proto = preds[1][-1] if len(preds[1]) == 3 else preds[1]
             self.mask_height, self.mask_width = proto.shape[2:]
         for i, pred in enumerate(p):
             if self.task == "seg":
@@ -436,6 +475,11 @@ class YOLO(Model):
                     self.input_shape,
                     upsample=True,
                 )  # HWC
+                if self.model_type == "yolo26_seg":
+                    # Crop masks in model space before restoring box coordinates.
+                    pred[:, :4] = scale_boxes(
+                        self.input_shape, pred[:, :4], img_shape
+                    )
             elif self.task == "obb":
                 pred[:, :4] = scale_boxes(
                     self.input_shape, pred[:, :4], img_shape, xywh=True
@@ -481,7 +525,9 @@ class YOLO(Model):
         try:
             image = qt_img_to_rgb_cv_img(image, image_path)
         except Exception as e:  # noqa
-            if self.task in {"det", "obb"}:
+            if self.task in {"det", "obb"} or self.model_type in {
+                "yolo26_seg", "yolo26_pose"
+            }:
                 raise ValueError(f"图片解码失败，未执行推理：{e}") from e
             logger.warning("Could not inference model")
             logger.warning(e)

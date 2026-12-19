@@ -80,6 +80,8 @@ _CUSTOM_MODELS = [
     "ppocr_v5",
     "deimv2",
     "yolo26",
+    "yolo26_seg",
+    "yolo26_pose",
 ]
 
 
@@ -227,6 +229,8 @@ _AUTO_LABELING_CONF_MODELS = [
     "dfine",
     "yolo12",
     "yolo26",
+    "yolo26_seg",
+    "yolo26_pose",
     "u_rtdetr",
     "yoloe",
     "grounding_sam2",
@@ -322,6 +326,8 @@ _AUTO_LABELING_PRESERVE_EXISTING_ANNOTATIONS_STATE_MODELS = [
     "yoloe",
     "segment_anything_2_video",
     "yolo26",
+    "yolo26_seg",
+    "yolo26_pose",
 ]
 
 
