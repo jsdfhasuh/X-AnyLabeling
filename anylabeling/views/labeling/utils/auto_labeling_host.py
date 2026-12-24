@@ -3,6 +3,7 @@
 import os
 import re
 import unicodedata
+from copy import copy
 from typing import Protocol, runtime_checkable
 from urllib.parse import parse_qsl, urlsplit
 
@@ -304,9 +305,71 @@ def resolve_resume_sequence_spec_v1(_context):
     raise HostContextValidationError("persistent_auto_labeling_resume_removed")
 
 
-def set_auto_labeling_host_context(context):
+def _directory_state(folders):
+    state = []
+    for path in folders:
+        info = os.stat(path, follow_symlinks=False)
+        state.append(
+            (_canonical(path), info.st_dev, info.st_ino, info.st_mtime_ns)
+        )
+    return state
+
+
+class PreparedHostBinding:
+    """One handoff from the opening worker to the embedded window."""
+
+    def __init__(self, context):
+        # Snapshot before walking the records so a replacement during the
+        # walk also invalidates this handoff. The host owns these directories.
+        self._folders = (
+            context._session_root,
+            os.path.join(context._session_root, "images"),
+            os.path.join(context._session_root, "labels"),
+        )
+        self._state = _directory_state(self._folders)
+        self._context = validate_auto_labeling_host_context(context)
+        self._identity = (
+            context.project_id,
+            context.active_session_id,
+            context._session_root,
+            context.session_purpose,
+        )
+        self._lease = context.annotation_session_lease
+        self._records = {
+            key: copy(record)
+            for key, record in context.image_records_by_path.items()
+        }
+
+    def consume(self, context):
+        owner, self._context = self._context, None
+        _validate_context_header(context)
+        _validate_context_services(context)
+        if (
+            context is not owner
+            or context.annotation_session_lease is not self._lease
+            or self._identity != (
+                context.project_id,
+                context.active_session_id,
+                context._session_root,
+                context.session_purpose,
+            )
+            or self._records != context.image_records_by_path
+        ):
+            raise HostContextValidationError("stale_host_binding")
+        # Recheck paths if files were replaced while the result was queued.
+        if self._state != _directory_state(self._folders):
+            return validate_auto_labeling_host_context(context)
+        return context
+
+
+def set_auto_labeling_host_context(context, *, prepared=None):
     global _active_host_context
-    _active_host_context = validate_auto_labeling_host_context(context)
+    if prepared is None:
+        _active_host_context = validate_auto_labeling_host_context(context)
+    elif isinstance(prepared, PreparedHostBinding):
+        _active_host_context = prepared.consume(context)
+    else:
+        raise HostContextValidationError("invalid_host_binding")
     return _active_host_context
 
 

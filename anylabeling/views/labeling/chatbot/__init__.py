@@ -1,9 +1,1 @@
-from .animation import *
-from .chat import *
-from .config import *
-from .general import *
-from .handler import *
-from .provider import *
-from .render import *
-from .style import *
-from .utils import *
+"""Shared widget styles and settings must not initialize chat services."""

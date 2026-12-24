@@ -12,6 +12,7 @@ from anylabeling.views.labeling.label_widget import LabelingWidget
 from anylabeling.views.labeling.utils.auto_labeling_host import (
     AutoLabelingHostContextProtocol,
     HostContextValidationError,
+    PreparedHostBinding,
     clear_auto_labeling_host_context,
     get_auto_labeling_host_context,
     resolve_model_fingerprint,
@@ -260,6 +261,51 @@ class AutoLabelingHostProtocolTests(unittest.TestCase):
                 "model_fingerprint_unavailable",
             ):
                 resolve_model_fingerprint(context)
+
+    def test_prepared_binding_checks_records_once_and_is_single_use(self):
+        from anylabeling.views.labeling.utils import auto_labeling_host
+
+        with tempfile.TemporaryDirectory() as tmp:
+            context = _context(Path(tmp))
+            auto = SimpleNamespace(
+                _bind_validated_host_context=mock.Mock(),
+            )
+            widget = SimpleNamespace(auto_labeling_widget=auto)
+            with mock.patch.object(
+                auto_labeling_host,
+                "_validate_record",
+                wraps=auto_labeling_host._validate_record,
+            ) as check:
+                prepared = PreparedHostBinding(context)
+                self.assertEqual(check.call_count, 1)
+                LabelingWidget.set_auto_labeling_host_context(
+                    widget, context, prepared=prepared
+                )
+                self.assertEqual(check.call_count, 1)
+                auto._bind_validated_host_context.assert_called_once_with(
+                    context
+                )
+                self.assertIs(get_auto_labeling_host_context(), context)
+                with self.assertRaises(HostContextValidationError):
+                    set_auto_labeling_host_context(context, prepared=prepared)
+
+    def test_handoff_rejects_changes_before_publishing_the_context(self):
+        for change in ("lease", "record", "missing_file", "session"):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as tmp:
+                context = _context(Path(tmp))
+                prepared = PreparedHostBinding(context)
+                path, record = next(iter(context.image_records_by_path.items()))
+                if change == "lease":
+                    context.annotation_session_lease.release()
+                elif change == "record":
+                    record.image_id = "other"
+                elif change == "session":
+                    context.active_session_id = "other"
+                else:
+                    Path(path).unlink()
+                with self.assertRaises(HostContextValidationError):
+                    set_auto_labeling_host_context(context, prepared=prepared)
+                self.assertIsNone(get_auto_labeling_host_context())
 
     def test_labeling_and_auto_widgets_forward_and_clear_context(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -28,7 +28,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from anylabeling.views.labeling.chatbot import ChatbotDialogStyle
+from anylabeling.views.labeling.chatbot.style import ChatbotDialogStyle
 
 
 class ClickableSlider(QSlider):

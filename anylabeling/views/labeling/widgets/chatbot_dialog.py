@@ -5,12 +5,13 @@ import os
 import re
 import shutil
 import threading
+import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from openai import OpenAI
 from PIL import Image
 
-from PyQt5.QtCore import QTimer, Qt, QSize, QPoint, QEvent
+from PyQt5.QtCore import QTimer, Qt, QSize, QPoint, QEvent, QPropertyAnimation
 from PyQt5.QtWidgets import (
     QDialog,
     QHBoxLayout,
@@ -43,7 +44,35 @@ from PyQt5.QtGui import (
 
 from anylabeling.app_info import __version__
 from anylabeling.config import get_work_directory
-from anylabeling.views.labeling.chatbot import *
+from anylabeling.views.labeling.chatbot.animation import PulsatingDot
+from anylabeling.views.labeling.chatbot.chat import ChatMessage
+from anylabeling.views.labeling.chatbot.config import (
+    ANIMATION_DURATION,
+    CHAT_PANEL_PERCENTAGE,
+    DEFAULT_PROVIDERS_DATA,
+    DEFAULT_WINDOW_SIZE,
+    DEFAULT_WINDOW_TITLE,
+    ICON_SIZE_NORMAL,
+    ICON_SIZE_SMALL,
+    INPUT_PANEL_PERCENTAGE,
+    MAX_MSG_INPUT_HEIGHT,
+    MIN_MSG_INPUT_HEIGHT,
+    PROVIDERS_CONFIG_PATH,
+)
+from anylabeling.views.labeling.chatbot.general import BatchProcessDialog
+from anylabeling.views.labeling.chatbot.handler import StreamingHandler
+from anylabeling.views.labeling.chatbot.provider import (
+    get_default_model_id,
+    get_models_data,
+    get_providers_data,
+    init_model_config,
+)
+from anylabeling.views.labeling.chatbot.style import (
+    ChatbotDialogStyle,
+    ChatMessageStyle,
+    CustomTooltip,
+)
+from anylabeling.views.labeling.chatbot.utils import save_json
 from anylabeling.views.labeling.logger import logger
 from anylabeling.views.labeling.utils.general import open_url
 from anylabeling.views.labeling.utils.qt import new_icon, new_icon_path

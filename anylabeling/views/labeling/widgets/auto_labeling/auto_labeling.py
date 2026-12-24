@@ -90,7 +90,7 @@ class AutoLabelingWidget(QWidget):
     ]
 
     @timed("labeling.open.auto_labeling_widget")
-    def __init__(self, parent):
+    def __init__(self, parent, *, builtin_configs=None):
         super().__init__()
         self.parent = parent
         self.auto_labeling_host_context = None
@@ -126,7 +126,7 @@ class AutoLabelingWidget(QWidget):
 
         self.skip_auto_prediction = False
         with span("labeling.open.model_manager"):
-            self.model_manager = ModelManager()
+            self.model_manager = ModelManager(builtin_configs=builtin_configs)
         self.model_manager.new_model_status.connect(self.on_new_model_status)
         self.new_model_selected.connect(self.model_manager.load_model)
         self.new_custom_model_selected.connect(
@@ -399,9 +399,12 @@ class AutoLabelingWidget(QWidget):
         self.refresh_continuous_run_availability()
 
     def set_auto_labeling_host_context(self, context):
-        self.auto_labeling_host_context = validate_auto_labeling_host_context(
-            context
+        return AutoLabelingWidget._bind_validated_host_context(
+            self, validate_auto_labeling_host_context(context)
         )
+
+    def _bind_validated_host_context(self, context):
+        self.auto_labeling_host_context = context
         refresh = getattr(self, "refresh_continuous_run_availability", None)
         if callable(refresh):
             refresh()

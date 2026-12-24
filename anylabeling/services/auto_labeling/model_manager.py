@@ -90,7 +90,7 @@ class ModelManager(QObject):
     request_next_files_requested = pyqtSignal()
     output_modes_changed = pyqtSignal(dict, str)
 
-    def __init__(self):
+    def __init__(self, *, builtin_configs=None):
         super().__init__()
         self.model_configs = []
 
@@ -113,7 +113,10 @@ class ModelManager(QObject):
             self.deliver_auto_labeling_payload, Qt.QueuedConnection
         )
 
-        self.load_model_configs()
+        if builtin_configs is None:
+            self.load_model_configs()
+        else:
+            self.load_model_configs(builtin_configs=builtin_configs)
 
     @staticmethod
     def _thread_is_running(thread):
@@ -213,7 +216,7 @@ class ModelManager(QObject):
 
         QTimer.singleShot(0, emit_if_still_safe)
 
-    def load_model_configs(self):
+    def load_model_configs(self, *, builtin_configs=None):
         """Load model configs"""
         # Load list of default models
         with pkg_resources.open_text(
@@ -243,7 +246,16 @@ class ModelManager(QObject):
         for model in model_list:
             model_config = {}
             config_file = model["config_file"]
-            if config_file.startswith(":/"):  # Config file is in resources
+            if (
+                builtin_configs is not None
+                and config_file.startswith(":/")
+                and config_file in builtin_configs
+            ):
+                # The host prepared only bundled resources for this opening.
+                # Keep user settings and per-model overrides out of the snapshot.
+                model_config = copy.deepcopy(builtin_configs[config_file])
+                model_config["config_file"] = config_file
+            elif config_file.startswith(":/"):
                 config_file_name = config_file[2:]
                 resource_path = pkg_resources.files(
                     auto_labeling_configs

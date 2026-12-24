@@ -46,7 +46,7 @@ class AIWorkerThread(QThread):
             providers_config = self.load_providers_config()
 
             if not models_config or not providers_config:
-                self.finished.emit("", False, "Configuration files not found")
+                self.finished.emit("", False, self._model_setup_message())
                 return
 
             settings = models_config.get("settings", {})
@@ -57,11 +57,7 @@ class AIWorkerThread(QThread):
             system_prompt = settings.get("system_prompt", None)
 
             if not provider or not model_id:
-                self.finished.emit(
-                    "",
-                    False,
-                    "Please configure model and provider in Chatbot (Ctrl+0)",
-                )
+                self.finished.emit("", False, self._model_setup_message())
                 return
 
             provider_info = providers_config.get(provider, {})
@@ -69,11 +65,7 @@ class AIWorkerThread(QThread):
             api_key = provider_info.get("api_key")
 
             if not api_address or not api_key:
-                self.finished.emit(
-                    "",
-                    False,
-                    f"Please configure API key for {provider} in Chatbot (Ctrl+0)",
-                )
+                self.finished.emit("", False, self._model_setup_message())
                 return
 
             if self._is_cancelled:
@@ -99,6 +91,11 @@ class AIWorkerThread(QThread):
         except Exception as e:
             if not self._is_cancelled:
                 self.finished.emit("", False, f"API call failed: {str(e)}")
+
+    def _model_setup_message(self):
+        if getattr(self.parent, "_project_embedded", False):
+            return "未配置视觉模型，无法使用 AI 辅助。你仍可以手动标注。"
+        return self.tr("Configure the model, API address and key in Chatbot first.")
 
     def process_special_references(self, prompt):
         if "@text" in prompt and self.current_text:

@@ -55,7 +55,6 @@ from .utils.auto_labeling_host import (
     clear_auto_labeling_host_context as clear_global_auto_labeling_host_context,
     get_auto_labeling_host_context,
     set_auto_labeling_host_context as set_global_auto_labeling_host_context,
-    validate_auto_labeling_host_context,
 )
 from .utils.auto_labeling_commit_bridge import (
     AnnotationCommitBridgeError,
@@ -72,11 +71,8 @@ from .widgets import (
     AutoLabelingWidget,
     BrightnessContrastDialog,
     Canvas,
-    ChatbotDialog,
-    ClassifierDialog,
     CompareViewManager,
     CompareViewSlider,
-    VQADialog,
     CrosshairSettingsDialog,
     FileDialogPreview,
     ShapeModifyDialog,
@@ -126,6 +122,8 @@ class LabelingWidget(LabelDialog):
         output_file=None,
         output_dir=None,
         pose_config_path=None,
+        image_tools=None,
+        builtin_configs=None,
     ):
         self.parent = parent
         if output is not None:
@@ -960,27 +958,6 @@ class LabelingWidget(LabelDialog):
                 "Perform conversion from circle to polygon with user-specified points"
             ),
         )
-        open_chatbot = action(
-            self.tr("ChatBot"),
-            self.open_chatbot,
-            shortcuts["open_chatbot"],
-            icon="psyduck",
-            tip=self.tr("Open chatbot dialog"),
-        )
-        open_vqa = action(
-            self.tr("VQA"),
-            self.open_vqa,
-            shortcuts["open_vqa"],
-            icon="husky",
-            tip=self.tr("Open VQA dialog"),
-        )
-        open_classifier = action(
-            self.tr("Classifier"),
-            self.open_classifier,
-            shortcuts["open_classifier"],
-            icon="ragdoll",
-            tip=self.tr("Open classifier dialog"),
-        )
         documentation = action(
             self.tr("Documentation"),
             self.documentation,
@@ -1687,9 +1664,6 @@ class LabelingWidget(LabelDialog):
             open_prev_image=open_prev_image,
             open_next_unchecked_image=open_next_unchecked_image,
             open_prev_unchecked_image=open_prev_unchecked_image,
-            open_chatbot=open_chatbot,
-            open_vqa=open_vqa,
-            open_classifier=open_classifier,
             shape_manager=shape_manager,
             loop_thru_labels=loop_thru_labels,
             loop_select_labels=loop_select_labels,
@@ -1970,6 +1944,38 @@ class LabelingWidget(LabelDialog):
         )
 
         self.tools = self.toolbar("Tools")
+        # Standalone defaults to all tools. Hosts choose which to register.
+        if image_tools is None:
+            image_tools = ("chatbot", "vqa", "classifier")
+        self.image_tool_actions = []
+        if "chatbot" in image_tools:
+            self.actions.open_chatbot = action(
+                self.tr("ChatBot"),
+                self._open_chatbot,
+                shortcuts["open_chatbot"],
+                icon="psyduck",
+                tip=self.tr("Open chatbot dialog"),
+            )
+            self.image_tool_actions.append(self.actions.open_chatbot)
+        if "vqa" in image_tools:
+            self.actions.open_vqa = action(
+                self.tr("VQA"),
+                self.open_vqa,
+                shortcuts["open_vqa"],
+                icon="husky",
+                tip=self.tr("Open VQA dialog"),
+            )
+            self.image_tool_actions.append(self.actions.open_vqa)
+        if "classifier" in image_tools:
+            # The role session installs its classifier after construction.
+            self.actions.open_classifier = action(
+                self.tr("Classifier"),
+                lambda: self.open_classifier(),
+                shortcuts["open_classifier"],
+                icon="ragdoll",
+                tip=self.tr("Open classifier dialog"),
+            )
+            self.image_tool_actions.append(self.actions.open_classifier)
         # Menu buttons on Left
         self.actions.tool = (
             # open_,
@@ -1997,10 +2003,7 @@ class LabelingWidget(LabelDialog):
             run_all_images,
             toggle_auto_labeling_widget,
             None,
-            open_chatbot,
-            open_vqa,
-            open_classifier,
-            None,
+            *(self.image_tool_actions + [None] if self.image_tool_actions else []),
             fit_width,
             zoom,
         )
@@ -2013,7 +2016,9 @@ class LabelingWidget(LabelDialog):
         central_layout.setContentsMargins(0, 0, 0, 0)
         self.label_instruction = QLabel(self.get_labeling_instruction())
         self.label_instruction.setContentsMargins(0, 0, 0, 0)
-        self.auto_labeling_widget = AutoLabelingWidget(self)
+        self.auto_labeling_widget = AutoLabelingWidget(
+            self, builtin_configs=builtin_configs
+        )
         if self.auto_labeling_host_context is not None:
             self.auto_labeling_widget.set_auto_labeling_host_context(
                 self.auto_labeling_host_context
@@ -2532,30 +2537,27 @@ class LabelingWidget(LabelDialog):
     def get_labeling_instruction(self):
         text_mode = self.tr("Mode:")
         text_shortcuts = self.tr("Shortcuts:")
-        text_chatbot = self.tr("Chatbot")
-        text_vqa = self.tr("VQA")
-        text_classifier = self.tr("Classifier")
-        text_previous = self.tr("Previous")
-        text_next = self.tr("Next")
-        text_rectangle = self.tr("Rectangle")
-        text_polygon = self.tr("Polygon")
-        text_rotation = self.tr("Rotation")
+        shortcuts = [(self.tr("Previous"), "A"), (self.tr("Next"), "D")]
         task = getattr(self, "_embedded_task", None)
-        rectangle = f" {text_rectangle}(<b>R</b>),"
-        polygon = f" {text_polygon}(<b>P</b>),"
-        rotation = f" {text_rotation}(<b>O</b>),"
-        drawing = {"detect": rectangle, "obb": rotation}.get(
-            task, rectangle + polygon + rotation
+        rectangle = (self.tr("Rectangle"), "R")
+        rotation = (self.tr("Rotation"), "O")
+        if task == "detect":
+            shortcuts.append(rectangle)
+        elif task == "obb":
+            shortcuts.append(rotation)
+        else:
+            shortcuts.extend([rectangle, (self.tr("Polygon"), "P"), rotation])
+        for action in self.image_tool_actions:
+            key = action.shortcut().toString()
+            if key:
+                shortcuts.append((action.text(), key))
+        hints = ", ".join(
+            f"{html.escape(name)}(<b>{html.escape(key)}</b>)"
+            for name, key in shortcuts
         )
         return (
             f"<b>{text_mode}</b> {self.canvas.get_mode()} | "
-            f"<b>{text_shortcuts}</b>"
-            f" {text_previous}(<b>A</b>),"
-            f" {text_next}(<b>D</b>),"
-            f"{drawing}"
-            f" {text_chatbot}(<b>Ctrl+1</b>),"
-            f" {text_vqa}(<b>Ctrl+2</b>),"
-            f" {text_classifier}(<b>Ctrl+3</b>)"
+            f"<b>{text_shortcuts}</b> {hints}"
         )
 
     @pyqtSlot()
@@ -3035,9 +3037,10 @@ class LabelingWidget(LabelDialog):
             if modify_shape_dialog.need_reload and self.filename:
                 self.load_file(self.filename)
 
-    def open_chatbot(self):
-        dialog = ChatbotDialog(self)
-        _ = dialog.exec_()
+    def _open_chatbot(self):
+        from .widgets.chatbot_dialog import ChatbotDialog
+
+        ChatbotDialog(self).exec_()
 
     def open_vqa(self):
         if not self.image_list:
@@ -3050,6 +3053,8 @@ class LabelingWidget(LabelDialog):
             return
 
         if not hasattr(self, "vqa_window") or self.vqa_window is None:
+            from .widgets.vqa_dialog import VQADialog
+
             self.vqa_window = VQADialog(self)
             self.vqa_window.setAttribute(Qt.WA_DeleteOnClose, False)
         if self.vqa_window.isVisible():
@@ -3067,6 +3072,8 @@ class LabelingWidget(LabelDialog):
                 ),
             )
             return
+
+        from .widgets.classifier_dialog import ClassifierDialog
 
         main_window = self
         while True:
@@ -5311,8 +5318,8 @@ class LabelingWidget(LabelDialog):
             current = bridge.record_loaded_label(label_file)
             context = self.auto_labeling_host_context
             if (
-                current.presence == "VALID_EMPTY"
-                and hasattr(context, "read_annotation_display_snapshot")
+                hasattr(context, "read_annotation_display_snapshot")
+                and current.presence == "VALID_EMPTY"
             ):
                 target = bridge.loaded_save_target or bridge._target(filename)
                 display = load_display(context, target, current)
@@ -5456,20 +5463,22 @@ class LabelingWidget(LabelDialog):
 
     # QT Overload
     @timed("labeling.open.bind_context")
-    def set_auto_labeling_host_context(self, context):
+    def set_auto_labeling_host_context(self, context, *, prepared=None):
         if getattr(self, "annotation_save_blocked", False):
             return False
-        context = validate_auto_labeling_host_context(context)
+        context = set_global_auto_labeling_host_context(
+            context, prepared=prepared
+        )
         self.auto_labeling_host_context = context
         controller = getattr(self, "empty_annotation_controller", None)
         if controller is not None:
             controller.invalidate_status()
             controller.configure_shortcut()
             controller.schedule_status_refresh()
-        set_global_auto_labeling_host_context(context)
         auto_widget = getattr(self, "auto_labeling_widget", None)
         if auto_widget is not None:
-            auto_widget.set_auto_labeling_host_context(context)
+            bind = getattr(auto_widget, "_bind_validated_host_context", None)
+            (bind or auto_widget.set_auto_labeling_host_context)(context)
         authoritative_counts = (
             LabelingWidget.refresh_auto_labeling_pending_review_counts(self)
         )

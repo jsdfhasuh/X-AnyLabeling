@@ -30,7 +30,6 @@ from anylabeling.views.labeling.utils.update_checker import (
     check_for_updates_sync,
 )
 from anylabeling.views.labeling.widgets.popup import Popup
-from anylabeling.views.labeling.chatbot.render import convert_markdown_to_html
 
 
 class AboutDialog(QDialog):
@@ -291,6 +290,10 @@ class AboutDialog(QDialog):
 
     def show_update_dialog(self, update_info):
         """Show update available dialog with Markdown support"""
+        from anylabeling.views.labeling.chatbot.render import (
+            convert_markdown_to_html,
+        )
+
         dialog = QDialog(self)
         dialog.setWindowTitle(self.tr("Update Available"))
         dialog.setMinimumSize(500, 400)
