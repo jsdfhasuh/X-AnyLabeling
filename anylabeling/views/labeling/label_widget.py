@@ -33,7 +33,6 @@ from PyQt5.QtWidgets import (
 
 from anylabeling.services.auto_labeling.types import AutoLabelingMode
 from anylabeling.services.auto_labeling import _THUMBNAIL_RENDER_MODELS
-from anylabeling.views.training import UltralyticsDialog
 
 from ...app_info import (
     __appname__,
@@ -2991,12 +2990,13 @@ class LabelingWidget(LabelDialog):
 
     # Trainer
     def start_training(self, mode):
-        if mode == "ultralytics":
-            dialog = UltralyticsDialog(self)
-        else:
+        if mode != "ultralytics":
             return
 
         try:
+            from anylabeling.views.training import UltralyticsDialog
+
+            dialog = UltralyticsDialog(self)
             _ = dialog.exec_()
         except Exception as e:
             self.error_message(
